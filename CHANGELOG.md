@@ -3,8 +3,6 @@
 ## 0.1.0 Alpha 3 - candidate
 
 Changes since [0.1.0 Alpha 2](https://github.com/emergencyhamnet/ehn-basestation/releases/tag/v0.1.0-alpha2).
-This release is not yet published.
-
 ### Added
 
 - Standalone APRS RF Gateway with TCP and serial KISS transports, a setup UI, packet
