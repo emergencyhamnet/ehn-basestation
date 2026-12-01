@@ -2,6 +2,8 @@
 
 Transport-neutral basestation for the Emergency Ham Network (EHN).
 
+Now supports APRS, Meshtastic, Meshcore and SMS Gateways.
+
 This repository contains the local alpha basestation, operator UI, and gateway integrations for
 MeshCore, Meshtastic USB, APRS RF, and Android SMS/RCS. The Android source is in
 [`android/sms-gateway`](android/sms-gateway/README.md). The separate Pi-port MeshCore project
