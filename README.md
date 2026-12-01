@@ -3,20 +3,22 @@
 Transport-neutral basestation for the Emergency Ham Network (EHN).
 
 This repository contains the local alpha basestation, operator UI, and gateway integrations for
-MeshCore USB, Meshtastic USB, and Android SMS/RCS. The Android source is in
+MeshCore, Meshtastic USB, APRS RF, and Android SMS/RCS. The Android source is in
 [`android/sms-gateway`](android/sms-gateway/README.md). The separate Pi-port MeshCore project
 and any Main Directory database or private station data are not included. See [LICENSE](LICENSE)
 for the MIT license.
 
 The basestation owns identity, routing, policy, durable delivery, and audit. Gateways are adapters:
-a MeshCore node on a Raspberry Pi (`meshcore-pi-port`), a USB-serial Meshtastic node, and an
-Android phone running the EHN SMS gateway app. Canonical architecture and specifications live in
+a MeshCore gateway, a USB-serial Meshtastic node, an APRS Gateway, and an Android phone
+running the EHN SMS gateway app. Canonical architecture and specifications live in
 the separate `ehn-docs` repository; this README covers installing and running this code.
 
-Status: **alpha / formal testing started 2026-10-01**. Python 3.11+ and SQLite. The base
-basestation uses the standard library; Meshtastic support is an optional dependency extra.
+Status: **0.1.0 Alpha 3 candidate**. Python 3.11+ and SQLite. The base
+installation requires pyserial; Meshtastic support is an optional dependency extra.
 Windows is the current development and alpha host; nothing here is Windows-specific except the
 helper scripts under `dev/windows`.
+
+See the [changelog](CHANGELOG.md) for changes and known limitations since Alpha 2.
 
 For day-to-day station operation and the current fresh Pi island setup, see the
 [EHN Basestation Operator Guide](OPERATOR_GUIDE.md).
@@ -24,13 +26,15 @@ For profile files, gateway addresses, listen ports, and USB device paths, see th
 [Configuration Guide](CONFIGURATION_GUIDE.md).
 The integrated Pi's MeshCore USB, Meshtastic USB, and Android ADB settings are detailed in the
 [Raspberry Pi Configuration Guide](PI_CONFIGURATION.md).
+For current component status, position sources, and the APRS-IS starter, see
+[Current Project Status And APRS Gateways](dev/current-status-and-aprs.md).
 
 ## Download The Android App
 
-The alpha Android app is distributed as a ZIP attached to the
-[EHN Basestation GitHub Releases](https://github.com/emergencyhamnet/ehn-basestation/releases).
-Open the latest **EHN Basestation Alpha** release, expand **Assets**, and download
-`ehn-relay-link-0.2.1-usb-dev-20261021.zip`. The ZIP contains the EHN Relay Link APK, its
+The existing alpha Android app is distributed in
+[0.1.0 Alpha 2](https://github.com/emergencyhamnet/ehn-basestation/releases/tag/v0.1.0-alpha2).
+Expand **Assets** and download `ehn-relay-link-0.2.1-usb-dev-20261021.zip`. The Alpha 3
+release is intended to reuse this same ZIP. The ZIP contains the EHN Relay Link APK, its
 installation guide, ADB helper scripts, MIT license, and SHA-256 checksums. Verify the APK
 against `SHA256SUMS.txt` before installing. The APK is debug-signed alpha software, not a
 production build; see the [Android installation guide](dev/windows/android-relay-installation.md)
@@ -47,7 +51,8 @@ To build the APK from source instead, see [the Android app build guide](android/
 | Workbench (field station) | `http://<host>:18098` | Operator UI, Messages, gateways, local Directory, Basestation panel, Android SMS API |
 | Authority console | `http://127.0.0.1:8105` | Main directory: add, edit, review, promote, delete members; redacted queue view |
 | MeshCore gateway link | `tcp://<pi>:7463` | Provided by `meshcore-pi-port` on the Pi; this repo is a client of it |
-| Meshtastic gateway | USB serial (alpha: `COM8`) | One basestation-owned serial broker; group channel index 1; provision with the official Meshtastic client |
+| Meshtastic gateway | USB serial (alpha: `COM8`) | Embedded by default, or an optional separate loopback service; exactly one serial owner |
+| APRS RF gateway | Loopback API `http://127.0.0.1:18099` | Separate gateway owns KISS transport, APRS protocol and transmit controls; routing is opt-in |
 | Android SMS app | polls `http://<host>:18098` | Provided by the EHN Android SMS gateway; this repo serves its API |
 
 ## Install
@@ -105,10 +110,16 @@ $py = ".\.venv\Scripts\python.exe"
 Bind the workbench to `0.0.0.0` so the Android phone can reach it. Keep the authority console on
 loopback. The phone must use the host's LAN address, for example
 `http://<host-LAN-IP>:18098`; `127.0.0.1` is reachable only from the basestation PC. Run exactly
-one process per port; duplicate listeners produce confusing mixed state. One workbench process
-must own the Meshtastic serial port.
+one process per port; duplicate listeners produce confusing mixed state. Exactly one process
+must own the Meshtastic serial port: either the embedded broker or the standalone gateway.
 
 Replace the example members with real ones in the authority console at `http://127.0.0.1:8105`.
+
+For manual, hidden Windows startup independent of chat or terminals, see
+[Windows background operation](dev/aprs-gateway-ui.md#windows-background-operation).
+The service manager provides Start/Stop/Restart/Status for the Basestation and APRS Gateway,
+with process-failure recovery and logs; Dire Wolf remains manually controlled.
+
 Field stations resolve unknown senders local-first, then against the authority DB, and copy the
 match locally.
 
@@ -140,12 +151,17 @@ Every external message starts with one address token; everything after the first
 | `& text` | this station's group (enabled radio group channels and eligible SMS members) |
 | `&NNJ text` | named NNJ group; other station aliases are unavailable until station routing exists |
 | `#sink-id text` | sensor or device submission to a configured sink |
-| `register` | lookup-only registration check |
+| `register` | registration check; opt-in APRS RF trial can create a pending request |
 
 Unknown senders who send valid addressed traffic get a provisional local record
 (`user-<hex>`, pending review) and their message is delivered; on the air they appear by RCS
-name or phone number until an operator promotes the record. `register` alone never creates a
-record. Full rules: `message-grammar.md` in `ehn-docs`.
+name or phone number until an operator promotes the record. On the existing SMS and mesh
+paths, `register` alone does not create a record. The separately enabled APRS RF trial
+creates a pending Directory user for an unknown exact callsign-SSID; see
+[APRS registration trial](dev/aprs-gateway-ui.md#aprs-registration-trial). The proposed
+shared Directory-owned design is described in
+[APRS Local Directory Definition](dev/aprs-directory-definition.md#directory-owned-registration-impact-review).
+Full released grammar: `message-grammar.md` in `ehn-docs`.
 
 `GROUP` members send and receive group traffic only; `DIRECT` members send and receive direct traffic only; `BOTH` members may do either. The older `&EHN-NNJ` address is retired. Incoming private-channel replies are queued as SMS for active `GROUP`/`BOTH` members with enabled SMS endpoints. Channel events currently lack a sender key, so those SMS messages are labeled `MeshCore group` rather than attributing an unverified person.
 
@@ -153,7 +169,9 @@ Meshtastic channel group text is classified and fanned out to eligible SMS recip
 traffic from SMS/RCS, MeshCore, and Meshtastic can be forwarded independently to enabled
 destinations; a failure on one transport does not stop attempts on the others. Radio text must
 pass the plaintext/ASCII policy. Disconnected radio group sends are reported as failures, not
-stored for automatic retransmission. Radio acceptance is not recipient receipt. A bounded
+generally stored for automatic retransmission. The optional standalone Meshtastic gateway
+retains inbound messages until processed and retries uncertain forwarding; retries may produce
+duplicates. Radio acceptance is not recipient receipt. A bounded
 200-entry, five-minute in-memory guard suppresses duplicate forwarding echoes and resets on
 restart.
 Recent Mesh Activity defaults to unique text messages, with five visible rows and

@@ -5,13 +5,14 @@ from typing import Any
 from ehn_basestation.core.contracts import DeliveryResult, DirectedPrivateDeliveryRequest
 from ehn_basestation.core.delivery_queue import DeliveryQueueService, RouteDeliveryWorkItem
 from ehn_basestation.gateways.meshtastic.broker import MeshtasticGatewayBroker
+from ehn_basestation.gateways.meshtastic.api_client import RemoteMeshtasticBroker
 
 
 class MeshtasticGatewayAdapter:
     def __init__(
         self,
         *,
-        broker: MeshtasticGatewayBroker,
+        broker: MeshtasticGatewayBroker | RemoteMeshtasticBroker,
         delivery_queue: DeliveryQueueService | None = None,
         station_id: str = "local-station",
     ) -> None:
@@ -93,5 +94,5 @@ class MeshtasticGatewayAdapter:
             "ok": bool(result.get("accepted")),
             "provider_message_id": result.get("transport_message_id"),
             "detail": result.get("detail"),
-            "retryable": result.get("status") == "unavailable",
+            "retryable": result.get("status") in {"unavailable", "timeout"},
         }

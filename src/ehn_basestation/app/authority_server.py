@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from ehn_basestation.app.settings import BasestationSettings, resolve_project_root
 from ehn_basestation.app.workbench_server import path_metadata
 from ehn_basestation.directory.delivery_store import DeliveryStore
-from ehn_basestation.directory.directory_store import DirectoryStore
+from ehn_basestation.directory.directory_store import DirectoryStore, DirectoryVerificationError
 from ehn_basestation.directory.station_store import StationStore
 
 
@@ -282,7 +282,10 @@ def release_authority_delivery_message_payload(settings: BasestationSettings, me
 
 def save_authority_user_payload(settings: BasestationSettings, request_payload: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
     store = _authority_store(settings)
-    saved = store.save_directory_user(request_payload, audit_actor="authority-console", audit_action="save_authority_user")
+    try:
+        saved = store.save_directory_user(request_payload, audit_actor="authority-console", audit_action="save_authority_user")
+    except DirectoryVerificationError as error:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)}
     return HTTPStatus.OK, {
         "ok": True,
         "message": "Authority user saved.",

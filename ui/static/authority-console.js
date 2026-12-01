@@ -366,7 +366,7 @@ function buildPayloadFromForm() {
   payload.identity = {
     ...(payload.identity || {}),
     identity_id: document.getElementById("identityIdInput").value.trim(),
-    display_name: identityDisplayName || displayName,
+    display_name: identityDisplayName,
     identity_type: payload.identity?.identity_type || "USER",
     messaging_mode: messagingMode,
     policy_id: payload.identity?.policy_id || "",
@@ -448,6 +448,11 @@ async function saveUser(event) {
   const payload = buildPayloadFromForm();
   if (!payload.user.display_name) {
     setEditorStatus("Display name is required.");
+    return;
+  }
+  if (payload.endpoints.some((endpoint) => endpoint.verified) && !payload.identity.display_name) {
+    setEditorStatus("Assign an EHN Identity before verifying an endpoint.");
+    document.getElementById("identityDisplayNameInput").focus();
     return;
   }
   setEditorStatus("Saving member...");

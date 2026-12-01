@@ -36,6 +36,7 @@ from ehn_basestation.app.workbench_server import (
     poll_meshcore_inbound_events,
     poll_meshtastic_inbound_events,
     _initialize_meshcore_group_ingest,
+    _local_station_services,
     _meshcore_group_sender_label,
     _select_target_delivery_endpoint,
     save_directory_user_payload,
@@ -208,7 +209,10 @@ class _FakeMeshCoreRuntimeClient:
 
 class WorkbenchServerPayloadTests(unittest.TestCase):
     def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
         self.settings = BasestationSettings.from_env(
+            project_root=Path(temporary.name),
             env={
                 "BASESTATION_MESHCORE_ENABLED": "1",
                 "BASESTATION_SMS_ENABLED": "0",
@@ -290,6 +294,30 @@ class WorkbenchServerPayloadTests(unittest.TestCase):
         self.assertFalse(processes["authority-console"]["control_available"])
         self.assertEqual(processes["peer-link-server"]["status"], "stopped")
         self.assertTrue(processes["peer-link-server"]["control_available"])
+
+    def test_local_service_status_reports_boot_state_and_partial_errors(self) -> None:
+        user = SimpleNamespace(returncode=0, stderr="", stdout=(
+            "Id=ehn-aprs-gateway.service\nLoadState=loaded\nActiveState=active\n"
+            "SubState=running\nUnitFileState=disabled\n\n"
+            "Id=ehn-meshcore-usb.service\nLoadState=not-found\nActiveState=inactive\n"
+            "SubState=dead\nUnitFileState=\n"
+        ))
+        system = SimpleNamespace(returncode=1, stderr="system bus unavailable", stdout="")
+        with patch("ehn_basestation.app.workbench_server.sys.platform", "linux"), \
+             patch("ehn_basestation.app.workbench_server.subprocess.run", side_effect=[user, system]), \
+             self.assertLogs("ehn_basestation.app.workbench_server", level="WARNING"):
+            result = _local_station_services()
+        self.assertTrue(result["available"])
+        self.assertIn("system bus unavailable", result["reason"])
+        self.assertEqual(result["items"][0]["boot_state"], "disabled")
+        self.assertEqual(result["items"][1]["load_state"], "not-found")
+
+    def test_local_service_status_does_not_infer_systemd_on_other_platforms(self) -> None:
+        with patch("ehn_basestation.app.workbench_server.sys.platform", "win32"), \
+             patch("ehn_basestation.app.workbench_server.subprocess.run") as run:
+            result = _local_station_services()
+        self.assertFalse(result["available"])
+        run.assert_not_called()
 
     def test_control_basestation_process_payload_starts_and_stops_managed_peer_link(self) -> None:
         app = create_app(settings=self.settings)

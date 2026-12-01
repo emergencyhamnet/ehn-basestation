@@ -1,12 +1,42 @@
 from __future__ import annotations
 
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 import uuid
+
+from ehn_aprs_gateway.protocol import normalize_aprs_address
+from ehn_basestation.directory.aprs_settings import APRSSettingsConflictError, validate_aprs_settings
+
+
+class AmbiguousEndpointError(LookupError):
+    pass
+
+
+class RegistrationConflictError(ValueError):
+    pass
+
+
+class APRSRegistrationConflictError(RegistrationConflictError):
+    pass
+
+
+class DirectoryVerificationError(ValueError):
+    pass
+
+
+def has_assigned_ehn_identity(label: str, user_id: str, retention_class: str) -> bool:
+    label = label.strip()
+    user_id = user_id.strip()
+    return bool(label) and not (
+        label == user_id
+        and (retention_class.strip().upper() == "FIELD_OBSERVED" or re.fullmatch(r"user-[0-9a-f]{12}", user_id))
+    )
 
 
 def _utc_now_iso() -> str:
@@ -19,6 +49,22 @@ def _new_record_id(prefix: str) -> str:
 
 def _normalize_bool(value: bool) -> int:
     return 1 if value else 0
+
+
+def _registration_address(network: str, address: str) -> tuple[str, str]:
+    network = str(network or "").strip().upper()
+    address = str(address or "").strip()
+    if not network or not address:
+        raise ValueError("Registration requires a network and address.")
+    if network == "APRS":
+        address = normalize_aprs_address(address)
+    return network, address
+
+
+def _registration_address_matches(network: str, first: str, second: str) -> bool:
+    if network == "APRS":
+        return normalize_aprs_address(first) == normalize_aprs_address(second)
+    return first.strip() == second
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,12 +278,97 @@ class DirectoryStore:
                     source_station_id TEXT NOT NULL,
                     details_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS aprs_user_settings (
+                    user_id TEXT PRIMARY KEY,
+                    settings_json TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(user_id) REFERENCES users(user_id)
+                );
+                CREATE TABLE IF NOT EXISTS aprs_registrations (
+                    address TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    requested_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    user_id TEXT,
+                    notice_state TEXT NOT NULL,
+                    notice_detail TEXT,
+                    notice_kind TEXT NOT NULL DEFAULT 'initial',
+                    last_request_id TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
             self._ensure_schema_columns(connection)
             connection.commit()
+            self._migrate_registration_requests(connection)
+
+    def _migrate_registration_requests(self, connection: sqlite3.Connection) -> None:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS registration_requests (
+                    network TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    requested_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    user_id TEXT,
+                    notice_state TEXT NOT NULL,
+                    notice_detail TEXT,
+                    notice_kind TEXT NOT NULL DEFAULT 'initial',
+                    last_request_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (network, address)
+                )
+                """
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS directory_migrations (name TEXT PRIMARY KEY)"
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS registration_receipts (
+                    network TEXT NOT NULL,
+                    receipt_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    user_id TEXT,
+                    endpoint_id TEXT,
+                    PRIMARY KEY (network, receipt_id)
+                )
+                """
+            )
+            migrated = connection.execute(
+                "SELECT 1 FROM directory_migrations WHERE name = ?",
+                ("registration_requests_v1",),
+            ).fetchone()
+            if migrated is None:
+                connection.execute(
+                    """
+                    INSERT INTO registration_requests
+                        (network, address, status, requested_at, updated_at, user_id,
+                         notice_state, notice_detail, notice_kind, last_request_id)
+                    SELECT 'APRS', address, status, requested_at, updated_at, user_id,
+                           notice_state, notice_detail, notice_kind, last_request_id
+                    FROM aprs_registrations
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO directory_migrations (name) VALUES (?)",
+                    ("registration_requests_v1",),
+                )
 
     def _ensure_schema_columns(self, connection: sqlite3.Connection) -> None:
+        registration_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(aprs_registrations)").fetchall()
+        }
+        if "notice_kind" not in registration_columns:
+            connection.execute(
+                "ALTER TABLE aprs_registrations ADD COLUMN notice_kind TEXT NOT NULL DEFAULT 'initial'"
+            )
+        if "last_request_id" not in registration_columns:
+            connection.execute(
+                "ALTER TABLE aprs_registrations ADD COLUMN last_request_id TEXT NOT NULL DEFAULT ''"
+            )
         user_profile_columns = {
             str(row[1])
             for row in connection.execute("PRAGMA table_info(user_profiles)").fetchall()
@@ -390,15 +521,28 @@ class DirectoryStore:
                 return None
             return self._entry_from_join_row(connection, row)
 
-    def find_user_by_endpoint(self, *, network: str, native_address: str) -> LocalUserEntry | None:
+    def find_user_by_endpoint(
+        self, *, network: str, native_address: str, require_unique: bool = False,
+        _connection: sqlite3.Connection | None = None,
+    ) -> LocalUserEntry | None:
         normalized_network = str(network or "").strip().upper()
         normalized_address = str(native_address or "").strip()
         if not normalized_network or not normalized_address:
             return None
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                SELECT
+        if normalized_network == "APRS":
+            normalized_address = normalize_aprs_address(normalized_address)
+        address_predicate = (
+            "UPPER(e.native_address) IN (?, ?)" if normalized_network == "APRS"
+            else "e.native_address = ?"
+        )
+        addresses = (
+            (normalized_address, normalized_address + "-0" if "-" not in normalized_address else normalized_address)
+            if normalized_network == "APRS" else (normalized_address,)
+        )
+        with (closing(self._connect()) if _connection is None else nullcontext(_connection)) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT DISTINCT
                     u.user_id,
                     u.display_name,
                     u.status,
@@ -422,15 +566,19 @@ class DirectoryStore:
                 JOIN identities i ON i.identity_id = e.identity_id
                 JOIN users u ON u.user_id = i.user_id
                 LEFT JOIN replication_state rs ON rs.record_type = 'user' AND rs.record_id = u.user_id
-                WHERE e.network = ? AND e.native_address = ?
+                WHERE e.network = ? AND {address_predicate}
                 ORDER BY e.priority DESC, i.updated_at DESC
-                LIMIT 1
+                LIMIT 2
                 """,
-                (self._origin_station_id, normalized_network, normalized_address),
-            ).fetchone()
-            if row is None:
+                (self._origin_station_id, normalized_network, *addresses),
+            ).fetchall()
+            if not rows:
                 return None
-            return self._entry_from_join_row(connection, row)
+            if (normalized_network == "APRS" or require_unique) and len(rows) > 1:
+                raise AmbiguousEndpointError(
+                    f"{normalized_network} endpoint {normalized_address} matches multiple identities."
+                )
+            return self._entry_from_join_row(connection, rows[0])
 
     def find_user_by_rcs_name(self, rcs_name: str) -> LocalUserEntry | None:
         normalized_name = str(rcs_name or "").strip()
@@ -534,10 +682,19 @@ class DirectoryStore:
         is_local_to_station = bool(incoming_user.get("is_local_to_station") in {True, "True", "true", 1, "1"})
         retention_class = str(incoming_user.get("retention_class") or incoming_profile.get("retention_class") or "TRUSTED_STATION").strip() or "TRUSTED_STATION"
         promotion_status = str(incoming_user.get("promotion_status") or incoming_profile.get("promotion_status") or "LOCAL_ONLY").strip() or "LOCAL_ONLY"
-        identity_display_name = str(incoming_identity.get("display_name") or incoming_profile.get("primary_identity_label") or display_name).strip() or display_name
+        requested_identity = str(incoming_identity.get("display_name") or incoming_profile.get("primary_identity_label") or "").strip()
+        identity_display_name = requested_identity or display_name
         identity_type = str(incoming_identity.get("identity_type") or incoming_profile.get("identity_type") or "USER").strip() or "USER"
         messaging_mode = str(incoming_identity.get("messaging_mode") or incoming_profile.get("messaging_mode") or "BOTH").strip() or "BOTH"
         policy_id = str(incoming_identity.get("policy_id") or incoming_profile.get("policy_profile") or "").strip() or None
+        if any(
+            isinstance(endpoint, dict)
+            and str(endpoint.get("network") or "").strip()
+            and str(endpoint.get("native_address") or "").strip()
+            and endpoint.get("verified") in {True, "True", "true", 1, "1", "Yes", "yes"}
+            for endpoint in incoming_endpoints
+        ) and not has_assigned_ehn_identity(requested_identity, user_id, retention_class):
+            raise DirectoryVerificationError("Assign an EHN Identity before verifying an endpoint.")
 
         with closing(self._connect()) as connection:
             existing = connection.execute(
@@ -641,6 +798,433 @@ class DirectoryStore:
             return reloaded
         raise LookupError(f"Saved directory user {user_id} could not be reloaded.")
 
+    def save_aprs_settings(self, user_id: str, payload: object, *, audit_actor: str = "system") -> LocalUserEntry:
+        if not isinstance(payload, dict):
+            raise ValueError("APRS settings must be an object.")
+        revision = payload.get("revision")
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            raise ValueError("APRS settings revision must be a nonnegative integer.")
+        now = _utc_now_iso()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            user = connection.execute(
+                "SELECT retention_class, promotion_status FROM users WHERE user_id = ?", (user_id,),
+            ).fetchone()
+            if user is None:
+                raise LookupError("EHN directory user was not found.")
+            if not connection.execute(
+                "SELECT 1 FROM endpoints e JOIN identities i ON i.identity_id = e.identity_id "
+                "WHERE i.user_id = ? AND UPPER(e.network) = 'APRS'", (user_id,),
+            ).fetchone():
+                raise ValueError("An APRS endpoint is required before saving APRS user settings.")
+            existing = connection.execute(
+                "SELECT revision FROM aprs_user_settings WHERE user_id = ?", (user_id,),
+            ).fetchone()
+            if revision != (existing[0] if existing else 0):
+                raise APRSSettingsConflictError("APRS settings changed elsewhere. Reload before saving.")
+            user_ids = {str(row[0]) for row in connection.execute("SELECT user_id FROM users")}
+            settings = validate_aprs_settings(payload, user_ids)
+            connection.execute(
+                "INSERT INTO aprs_user_settings VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET settings_json=excluded.settings_json, "
+                "revision=excluded.revision, updated_at=excluded.updated_at",
+                (user_id, json.dumps(settings), revision + 1, now),
+            )
+            connection.execute("UPDATE users SET updated_at = ? WHERE user_id = ?", (now, user_id))
+            self._upsert_replication_state(
+                connection, record_type="user", record_id=user_id, last_modified_at=now,
+                replication_class=str(user[0]), promotion_state=str(user[1]),
+            )
+            self._record_audit_event(
+                connection, actor=audit_actor, action="save_aprs_settings", subject_type="user",
+                subject_id=user_id, summary="Saved inactive APRS user rules.",
+                details={"revision": revision + 1, "message_rules": len(settings["messages"]),
+                         "position_rules": len(settings["positions"]), "execution_enabled": False},
+            )
+            connection.commit()
+        entry = self.get_user_by_id(user_id)
+        if entry is None:
+            raise LookupError("Saved APRS settings could not be reloaded.")
+        return entry
+
+    def _create_pending_registration_user(
+        self, connection: sqlite3.Connection, network: str, address: str, display_name: str,
+    ) -> str:
+        addresses = (address, address + "-0" if "-" not in address else address) if network == "APRS" else (address, address)
+        predicate = "UPPER(native_address) IN (?, ?)" if network == "APRS" else "native_address IN (?, ?)"
+        if connection.execute(
+            f"SELECT 1 FROM endpoints WHERE UPPER(network) = ? AND {predicate} LIMIT 1",
+            (network, *addresses),
+        ).fetchone():
+            raise RegistrationConflictError(f"{network} address already has a Directory endpoint.")
+        return self.create_local_user(
+            display_name=display_name, endpoint_network=network, endpoint_address=address,
+            retention_class="FIELD_OBSERVED", endpoint_trust_level="draft",
+            status="pending", endpoint_enabled=False, replication_class="FIELD_OBSERVED",
+            audit_actor="router", _connection=connection,
+        ).user.user_id
+
+    def migrate_pending_aprs_registrations(self) -> list[str]:
+        conflicts: list[str] = []
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT r.address FROM registration_requests r LEFT JOIN users u ON u.user_id = r.user_id "
+                "WHERE r.network = 'APRS' AND r.status = 'pending' AND u.user_id IS NULL"
+            ).fetchall()
+            for (address,) in rows:
+                normalized = normalize_aprs_address(address)
+                alternatives = (normalized, normalized + "-0" if "-" not in normalized else normalized)
+                exists = connection.execute(
+                    "SELECT 1 FROM endpoints WHERE UPPER(network) = 'APRS' "
+                    "AND UPPER(native_address) IN (?, ?) LIMIT 1", alternatives,
+                ).fetchone()
+                if exists is None:
+                    user_id = self._create_pending_registration_user(
+                        connection, "APRS", normalized, normalized.split("-", 1)[0],
+                    )
+                    connection.execute(
+                        "UPDATE registration_requests SET user_id = ? WHERE network = 'APRS' AND address = ?", (user_id, address),
+                    )
+                else:
+                    conflicts.append(address)
+        return conflicts
+
+    def is_pending_aprs_user(self, address: str, user_id: str) -> bool:
+        return self.is_pending_registration_user("APRS", address, user_id)
+
+    def is_pending_registration_user(
+        self, network: str, address: str, user_id: str, *, _connection: sqlite3.Connection | None = None,
+    ) -> bool:
+        network, address = _registration_address(network, address)
+        with (closing(self._connect()) if _connection is None else nullcontext(_connection)) as connection:
+            return connection.execute(
+                "SELECT 1 FROM registration_requests WHERE network = ? AND address = ? AND user_id = ? "
+                "AND status IN ('pending', 'rejected')", (network, address, user_id),
+            ).fetchone() is not None
+
+    def request_aprs_registration(
+        self, address: str, *, received_at: datetime, new_message: bool = False, request_id: str = "",
+    ) -> None:
+        address = normalize_aprs_address(address)
+        try:
+            self.request_registration(
+                "APRS", address, display_name=address.split("-", 1)[0], received_at=received_at,
+                new_message=new_message, request_id=request_id,
+            )
+        except RegistrationConflictError as exc:
+            raise APRSRegistrationConflictError(str(exc)) from exc
+
+    def request_registration(
+        self, network: str, address: str, *, display_name: str, received_at: datetime,
+        new_message: bool = False, request_id: str = "",
+        _connection: sqlite3.Connection | None = None,
+    ) -> None:
+        network, address = _registration_address(network, address)
+        display_name = str(display_name or "").strip()
+        if not display_name:
+            raise ValueError("Registration requires a display name.")
+        now = _utc_now_iso()
+        with (closing(self._connect()) if _connection is None else nullcontext(_connection)) as connection, (
+            connection if _connection is None else nullcontext()
+        ):
+            connection.row_factory = sqlite3.Row
+            if _connection is None:
+                connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT * FROM registration_requests WHERE network = ? AND address = ?", (network, address),
+            ).fetchone()
+            if existing is not None and (not new_message or (request_id and request_id == existing["last_request_id"])):
+                return
+            if existing is not None and existing["status"] == "pending":
+                if connection.execute("SELECT 1 FROM users WHERE user_id = ?", (existing["user_id"],)).fetchone() is None:
+                    user_id = self._create_pending_registration_user(connection, network, address, display_name)
+                    connection.execute(
+                        "UPDATE registration_requests SET user_id = ? WHERE network = ? AND address = ?",
+                        (user_id, network, address),
+                    )
+                if existing["notice_state"] not in {"queued", "sending"}:
+                    connection.execute(
+                        "UPDATE registration_requests SET notice_state = 'queued', notice_detail = NULL, "
+                        "notice_kind = 'repeat', updated_at = ? WHERE network = ? AND address = ?", (now, network, address),
+                    )
+                connection.execute(
+                    "UPDATE registration_requests SET last_request_id = ? WHERE network = ? AND address = ?",
+                    (request_id, network, address),
+                )
+                return
+            if connection.execute(
+                "SELECT COUNT(*) FROM registration_requests WHERE network = ? AND status = 'pending'", (network,),
+            ).fetchone()[0] >= 100:
+                raise RegistrationConflictError(f"{network} registration queue is full.")
+            user_id = existing["user_id"] if existing is not None and existing["status"] == "rejected" else None
+            user = connection.execute("SELECT status FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if user is not None and user["status"] == "rejected":
+                identities = connection.execute("SELECT identity_id, status FROM identities WHERE user_id = ?", (user_id,)).fetchall()
+                endpoints = connection.execute(
+                    "SELECT e.network, e.native_address, e.enabled FROM endpoints e "
+                    "JOIN identities i ON i.identity_id = e.identity_id WHERE i.user_id = ?", (user_id,),
+                ).fetchall()
+                if (
+                    len(identities) != 1 or identities[0]["status"] != "rejected" or len(endpoints) != 1
+                    or endpoints[0]["network"].upper() != network
+                    or not _registration_address_matches(network, endpoints[0]["native_address"], address)
+                    or endpoints[0]["enabled"]
+                ):
+                    raise RegistrationConflictError("Rejected Directory user has changed; review it in the Directory.")
+                connection.execute("UPDATE users SET status = 'pending', updated_at = ? WHERE user_id = ?", (now, user_id))
+                connection.execute("UPDATE identities SET status = 'pending', updated_at = ? WHERE identity_id = ?", (now, identities[0]["identity_id"]))
+            else:
+                user_id = self._create_pending_registration_user(connection, network, address, display_name)
+            connection.execute(
+                """
+                INSERT INTO registration_requests
+                    (network, address, status, requested_at, updated_at, user_id, notice_state, last_request_id)
+                VALUES (?, ?, 'pending', ?, ?, ?, 'queued', ?)
+                ON CONFLICT(network, address) DO UPDATE SET status = 'pending', requested_at = excluded.requested_at,
+                    updated_at = excluded.updated_at, user_id = excluded.user_id, notice_state = 'queued',
+                    notice_detail = NULL, notice_kind = 'initial', last_request_id = excluded.last_request_id
+                """, (network, address, received_at.astimezone(timezone.utc).isoformat(), now, user_id, request_id),
+            )
+            if existing is not None:
+                self._record_audit_event(
+                    connection, actor="system", action=f"{network.lower()}_registration_reopened",
+                    subject_type=f"{network.lower()}_registration", subject_id=address,
+                    summary=f"{network} registration requested again.", details={"previous_status": existing["status"]},
+                )
+
+    def apply_registration_receipt(
+        self, network: str, receipt_id: str,
+        apply: Callable[[sqlite3.Connection], tuple[str, str | None, str | None]],
+    ) -> tuple[str, str | None, str | None]:
+        if not network or not receipt_id:
+            raise ValueError("A registration receipt requires a network and receipt ID.")
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = connection.execute(
+                "SELECT outcome, user_id, endpoint_id FROM registration_receipts "
+                "WHERE network = ? AND receipt_id = ?", (network, receipt_id),
+            ).fetchone()
+            if previous is not None:
+                return previous[0], previous[1], previous[2]
+            outcome, user_id, endpoint_id = apply(connection)
+            connection.execute(
+                "INSERT INTO registration_receipts VALUES (?, ?, ?, ?, ?)",
+                (network, receipt_id, outcome, user_id, endpoint_id),
+            )
+            return outcome, user_id, endpoint_id
+
+    def forget_registration_receipt(self, network: str, receipt_id: str) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "DELETE FROM registration_receipts WHERE network = ? AND receipt_id = ?", (network, receipt_id),
+            )
+
+    def list_aprs_registrations(self) -> list[dict[str, object]]:
+        return [
+            {key: value for key, value in row.items() if key != "network"}
+            for row in self.list_registration_requests(network="APRS")
+        ]
+
+    def list_registration_requests(self, *, network: str | None = None) -> list[dict[str, object]]:
+        normalized_network = str(network or "").strip().upper()
+        with closing(self._connect()) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT network, address, status, requested_at, updated_at, user_id, notice_state,
+                       notice_detail, notice_kind, last_request_id
+                FROM registration_requests WHERE (? = '' OR network = ?)
+                ORDER BY (status = 'pending') DESC, updated_at DESC LIMIT 200
+                """, (normalized_network, normalized_network),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def decide_aprs_registration(
+        self, address: str, action: str, *, link_user_id: str | None = None,
+    ) -> None:
+        try:
+            self.decide_registration("APRS", address, action, link_user_id=link_user_id)
+        except RegistrationConflictError as exc:
+            raise APRSRegistrationConflictError(str(exc)) from exc
+
+    def decide_registration(
+        self, network: str, address: str, action: str, *, link_user_id: str | None = None,
+    ) -> None:
+        network, address = _registration_address(network, address)
+        callsign = address.split("-", 1)[0] if network == "APRS" else ""
+        if action not in {"approve", "reject"} or (link_user_id is not None and action != "approve"):
+            raise ValueError("Choose approve or reject.")
+        if link_user_id is not None and network != "APRS":
+            raise ValueError("Merging registrations is not supported for this network.")
+        status = "approved" if action == "approve" else "rejected"
+        now = _utc_now_iso()
+        with closing(self._connect()) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN IMMEDIATE")
+            entry = connection.execute(
+                "SELECT * FROM registration_requests WHERE network = ? AND address = ?", (network, address)
+            ).fetchone()
+            if entry is None or entry["status"] != "pending":
+                raise RegistrationConflictError("Registration no longer has the required status.")
+            if entry["notice_state"] == "sending":
+                raise RegistrationConflictError("A registration reply is in progress. Try again shortly.")
+            user_id = entry["user_id"]
+            identities = connection.execute(
+                "SELECT identity_id, status FROM identities WHERE user_id = ?", (user_id,),
+            ).fetchall()
+            endpoints = connection.execute(
+                "SELECT e.* FROM endpoints e JOIN identities i ON i.identity_id = e.identity_id WHERE i.user_id = ?",
+                (user_id,),
+            ).fetchall()
+            candidate = connection.execute(
+                "SELECT status, retention_class, promotion_status FROM users WHERE user_id = ?", (user_id,),
+            ).fetchone()
+            if (
+                candidate is None or candidate["status"] != "pending" or len(identities) != 1
+                or identities[0]["status"] != "pending" or len(endpoints) != 1
+                or endpoints[0]["network"].upper() != network
+                or not _registration_address_matches(network, endpoints[0]["native_address"], address)
+                or endpoints[0]["enabled"]
+            ):
+                raise RegistrationConflictError(f"Pending Directory user or {network} endpoint has changed; review it in the Directory.")
+            aliases = (address, address + "-0" if "-" not in address else address) if network == "APRS" else (address, address)
+            predicate = "UPPER(native_address) IN (?, ?)" if network == "APRS" else "native_address IN (?, ?)"
+            matches = connection.execute(
+                f"SELECT endpoint_id FROM endpoints WHERE UPPER(network) = ? AND {predicate}", (network, *aliases),
+            ).fetchall()
+            if len(matches) != 1:
+                raise RegistrationConflictError("Multiple Directory endpoints match this exact address.")
+            endpoint = endpoints[0]
+            if link_user_id is not None:
+                target = connection.execute(
+                    """
+                    SELECT i.identity_id, u.retention_class, u.promotion_status
+                    FROM users u JOIN identities i ON i.user_id = u.user_id
+                    WHERE u.user_id = ? AND u.user_id != ? AND u.status IN ('active', 'observed')
+                      AND i.status IN ('active', 'observed')
+                      AND (u.display_name = ? COLLATE NOCASE OR i.display_name = ? COLLATE NOCASE
+                           OR u.user_id = ? COLLATE NOCASE)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM identities other_i JOIN endpoints e ON e.identity_id = other_i.identity_id
+                          WHERE other_i.user_id = u.user_id AND UPPER(e.network) = 'APRS'
+                      )
+                    """, (link_user_id, user_id, callsign, callsign, callsign),
+                ).fetchall()
+                if len(target) != 1:
+                    raise RegistrationConflictError("The selected user must match the callsign and have no APRS endpoint.")
+                connection.execute(
+                    "UPDATE endpoints SET identity_id = ?, enabled = 1, replication_class = ?, updated_at = ? WHERE endpoint_id = ?",
+                    (target[0]["identity_id"], target[0]["retention_class"], now, endpoint["endpoint_id"]),
+                )
+                self._upsert_replication_state(
+                    connection, record_type="endpoint", record_id=endpoint["endpoint_id"], last_modified_at=now,
+                    replication_class=target[0]["retention_class"], promotion_state=target[0]["promotion_status"],
+                )
+                self.delete_directory_user(user_id, audit_actor="operator", audit_action="merge_aprs_pending_user", _connection=connection)
+                user_id = link_user_id
+            else:
+                connection.execute("UPDATE users SET status = ?, updated_at = ? WHERE user_id = ?", ("active" if action == "approve" else "rejected", now, user_id))
+                connection.execute("UPDATE identities SET status = ?, updated_at = ? WHERE identity_id = ?", ("active" if action == "approve" else "rejected", now, identities[0]["identity_id"]))
+                for record_type, record_id in (("user", user_id), ("identity", identities[0]["identity_id"])):
+                    self._upsert_replication_state(
+                        connection, record_type=record_type, record_id=record_id, last_modified_at=now,
+                        replication_class=candidate["retention_class"], promotion_state=candidate["promotion_status"],
+                    )
+                if action == "approve":
+                    connection.execute("UPDATE endpoints SET enabled = 1, updated_at = ? WHERE endpoint_id = ?", (now, endpoint["endpoint_id"]))
+                    self._upsert_replication_state(
+                        connection, record_type="endpoint", record_id=endpoint["endpoint_id"], last_modified_at=now,
+                        replication_class=endpoint["replication_class"], promotion_state=candidate["promotion_status"],
+                    )
+            connection.execute(
+                """
+                UPDATE registration_requests SET status = ?, updated_at = ?, user_id = ?,
+                    notice_state = ?, notice_detail = NULL WHERE network = ? AND address = ?
+                """, (status, now, user_id, "queued" if action == "approve" else "cancelled", network, address),
+            )
+            self._record_audit_event(
+                connection, actor="operator", action=f"{network.lower()}_registration_{action}",
+                subject_type=f"{network.lower()}_registration", subject_id=address,
+                summary=f"{network} registration {status}.",
+                details={"user_id": user_id, "linked": link_user_id is not None},
+            )
+
+    def claim_aprs_registration_notice(self) -> tuple[str, str] | None:
+        return self.claim_registration_notice("APRS")
+
+    def claim_registration_notice(self, network: str) -> tuple[str, str] | None:
+        network = str(network or "").strip().upper()
+        if not network:
+            raise ValueError("Registration requires a network.")
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE registration_requests SET notice_state = 'expired' "
+                "WHERE network = ? AND notice_state = 'queued' AND updated_at <= ?",
+                (network, cutoff),
+            )
+            row = connection.execute(
+                """
+                SELECT address,
+                    CASE WHEN status = 'pending' AND notice_kind = 'repeat' THEN 'pending_repeat'
+                         ELSE status END
+                FROM registration_requests WHERE network = ? AND notice_state = 'queued'
+                ORDER BY (status = 'approved') DESC, updated_at LIMIT 1
+                """, (network,),
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "UPDATE registration_requests SET notice_state = 'sending' WHERE network = ? AND address = ?",
+                (network, row[0]),
+            )
+            return row[0], row[1]
+
+    def aprs_registration_display_name(self, address: str) -> str | None:
+        return self.registration_display_name("APRS", address)
+
+    def registration_display_name(self, network: str, address: str) -> str | None:
+        network, address = _registration_address(network, address)
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                SELECT u.display_name FROM registration_requests r
+                JOIN users u ON u.user_id = r.user_id
+                WHERE r.network = ? AND r.address = ? AND r.status = 'approved' AND r.notice_state = 'sending'
+                """, (network, address),
+            ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def finish_aprs_registration_notice(self, address: str, state: str, detail: str | None = None) -> None:
+        self.finish_registration_notice("APRS", address, state, detail)
+
+    def finish_registration_notice(self, network: str, address: str, state: str, detail: str | None = None) -> None:
+        network, address = _registration_address(network, address)
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE registration_requests SET notice_state = ?, notice_detail = ? "
+                "WHERE network = ? AND address = ? AND notice_state = 'sending'",
+                (state, detail, network, address),
+            )
+
+    def recover_aprs_registration_notices(self) -> None:
+        self.recover_registration_notices("APRS")
+
+    def recover_registration_notices(self, network: str) -> None:
+        network = str(network or "").strip().upper()
+        if not network:
+            raise ValueError("Registration requires a network.")
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
+                UPDATE registration_requests SET notice_state = 'uncertain',
+                    notice_detail = 'Reply was interrupted; it will not be sent again automatically.'
+                WHERE network = ? AND notice_state = 'sending'
+                """, (network,),
+            )
+
     def create_local_user(
         self,
         *,
@@ -655,13 +1239,17 @@ class DirectoryStore:
         endpoint_address: str | None = None,
         endpoint_trust_level: str = "local",
         endpoint_verified: bool = False,
+        status: str = "active",
+        endpoint_enabled: bool = True,
+        replication_class: str = "FIELD_OPERATIONAL",
         audit_actor: str = "system",
+        _connection: sqlite3.Connection | None = None,
     ) -> LocalUserEntry:
         now = _utc_now_iso()
         user = UserRecord(
             user_id=_new_record_id("user"),
             display_name=str(display_name).strip(),
-            status="active",
+            status=status,
             home_region=str(home_region).strip(),
             is_local_to_station=True,
             retention_class=str(retention_class).strip() or "FIELD_OPERATIONAL",
@@ -676,7 +1264,7 @@ class DirectoryStore:
             display_name=str(identity_display_name or display_name).strip(),
             messaging_mode=str(messaging_mode).strip() or "BOTH",
             policy_id=None,
-            status="active",
+            status=status,
             created_at=now,
             updated_at=now,
         )
@@ -684,7 +1272,13 @@ class DirectoryStore:
         endpoints: list[EndpointRecord] = []
         normalized_network = str(endpoint_network or "").strip().upper()
         normalized_address = str(endpoint_address or "").strip()
+        if normalized_network == "APRS":
+            normalized_address = normalize_aprs_address(normalized_address)
         if normalized_network and normalized_address:
+            if endpoint_verified and not has_assigned_ehn_identity(
+                str(identity_display_name or ""), user.user_id, user.retention_class,
+            ):
+                raise DirectoryVerificationError("Assign an EHN Identity before verifying an endpoint.")
             endpoints.append(
                 EndpointRecord(
                     endpoint_id=_new_record_id("endpoint"),
@@ -692,17 +1286,17 @@ class DirectoryStore:
                     network=normalized_network,
                     native_address=normalized_address,
                     verified=bool(endpoint_verified),
-                    enabled=True,
+                    enabled=endpoint_enabled,
                     priority=100,
                     trust_level=str(endpoint_trust_level).strip() or "local",
-                    replication_class="FIELD_OPERATIONAL",
+                    replication_class=replication_class,
                     last_verified_at=now if endpoint_verified else None,
                     capability_tags="",
                     updated_at=now,
                 )
             )
 
-        with closing(self._connect()) as connection:
+        with (closing(self._connect()) if _connection is None else nullcontext(_connection)) as connection:
             connection.execute(
                 """
                 INSERT INTO users (
@@ -771,7 +1365,7 @@ class DirectoryStore:
                 record_type="user",
                 record_id=user.user_id,
                 last_modified_at=now,
-                replication_class="FIELD_OPERATIONAL",
+                replication_class=replication_class,
                 promotion_state=user.promotion_status,
             )
             self._upsert_replication_state(
@@ -779,7 +1373,7 @@ class DirectoryStore:
                 record_type="identity",
                 record_id=identity.identity_id,
                 last_modified_at=now,
-                replication_class="FIELD_OPERATIONAL",
+                replication_class=replication_class,
                 promotion_state=user.promotion_status,
             )
             for endpoint in endpoints:
@@ -804,7 +1398,8 @@ class DirectoryStore:
                     "endpoint_count": len(endpoints),
                 },
             )
-            connection.commit()
+            if _connection is None:
+                connection.commit()
 
         return LocalUserEntry(user=user, identity=identity, endpoints=tuple(endpoints))
 
@@ -885,12 +1480,15 @@ class DirectoryStore:
         }
         return self.save_directory_user(payload, audit_actor="router", audit_action="create_provisional_sender")
 
-    def delete_directory_user(self, user_id: str, *, audit_actor: str = "system", audit_action: str = "delete_directory_user") -> bool:
+    def delete_directory_user(
+        self, user_id: str, *, audit_actor: str = "system", audit_action: str = "delete_directory_user",
+        _connection: sqlite3.Connection | None = None,
+    ) -> bool:
         normalized_user_id = str(user_id or "").strip()
         if not normalized_user_id:
             return False
 
-        with closing(self._connect()) as connection:
+        with (closing(self._connect()) if _connection is None else nullcontext(_connection)) as connection:
             row = connection.execute(
                 """
                 SELECT u.display_name
@@ -949,6 +1547,7 @@ class DirectoryStore:
                     tuple(identity_ids),
                 )
 
+            connection.execute("DELETE FROM aprs_user_settings WHERE user_id = ?", (normalized_user_id,))
             connection.execute("DELETE FROM user_profiles WHERE user_id = ?", (normalized_user_id,))
             connection.execute(
                 "DELETE FROM replication_state WHERE record_type = 'user' AND record_id = ?",
@@ -969,7 +1568,8 @@ class DirectoryStore:
                     "display_name": display_name,
                 },
             )
-            connection.commit()
+            if _connection is None:
+                connection.commit()
         return True
 
     def reset_directory_users(self, *, audit_actor: str = "system", include_audit: bool = False) -> dict[str, int]:
@@ -983,6 +1583,7 @@ class DirectoryStore:
             connection.execute("DELETE FROM endpoints")
             connection.execute("DELETE FROM identity_profiles")
             connection.execute("DELETE FROM identities")
+            connection.execute("DELETE FROM aprs_user_settings")
             connection.execute("DELETE FROM user_profiles")
             connection.execute("DELETE FROM users")
             connection.execute("DELETE FROM replication_state")
@@ -1043,7 +1644,13 @@ class DirectoryStore:
             roles = [item for item in str(user_profile_row[11] or "").split("|") if item]
             active_group_member = bool(user_profile_row[12])
 
+        aprs_row = connection.execute(
+            "SELECT settings_json, revision, updated_at FROM aprs_user_settings WHERE user_id = ?", (user.user_id,),
+        ).fetchone()
+        aprs_settings = json.loads(aprs_row[0]) if aprs_row else {"messages": [], "positions": [], "execution_enabled": False}
+        aprs_settings.update({"revision": aprs_row[1] if aprs_row else 0, "updated_at": aprs_row[2] if aprs_row else None})
         return {
+            "aprs": aprs_settings,
             "personal": {
                 "display_name": user.display_name,
                 "given_name": str(user_profile_row[0]) if user_profile_row else "",
@@ -1202,6 +1809,8 @@ class DirectoryStore:
             native_address = str(raw_endpoint.get("native_address") or "").strip()
             if not network or not native_address:
                 continue
+            if network == "APRS":
+                native_address = normalize_aprs_address(native_address)
             endpoint_id = str(raw_endpoint.get("endpoint_id") or "").strip() or _new_record_id("endpoint")
             verified = raw_endpoint.get("verified") in {True, "True", "true", 1, "1", "Yes", "yes"}
             enabled = verified or raw_endpoint.get("enabled") not in {False, "False", "false", 0, "0", "No", "no"}

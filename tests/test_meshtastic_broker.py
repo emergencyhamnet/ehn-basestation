@@ -44,6 +44,8 @@ class _FakeInterface:
         self.isConnected.set()
         self.localNode = _FakeNode()
         self.sent: list[dict[str, object]] = []
+        self.sent_data: list[dict[str, object]] = []
+        self.fail_data_on_call: int | None = None
         self.closed = False
         self.nodes: dict[str, dict[str, object]] = {}
         self.metadata = None
@@ -51,6 +53,12 @@ class _FakeInterface:
     def sendText(self, text: str, **kwargs):
         self.sent.append({"text": text, **kwargs})
         return SimpleNamespace(id=456)
+
+    def sendData(self, data, **kwargs):
+        self.sent_data.append({"data": data, **kwargs})
+        if self.fail_data_on_call == len(self.sent_data):
+            raise OSError("radio unavailable")
+        return SimpleNamespace(id=789 + len(self.sent_data))
 
     def close(self) -> None:
         self.closed = True
@@ -115,6 +123,43 @@ class MeshtasticGatewayBrokerTests(unittest.TestCase):
         self.assertEqual(self.interface.sent[0]["onResponse"].__name__, "onAckNak")
         self.assertNotIn("onResponseAckPermitted", self.interface.sent[0])
 
+    def test_send_telemetry_uses_existing_interface_without_ack_or_automatic_retry(self) -> None:
+        from meshtastic.protobuf import telemetry_pb2
+
+        environment = telemetry_pb2.Telemetry(time=123)
+        environment.environment_metrics.temperature = 20
+        power = telemetry_pb2.Telemetry(time=123)
+        power.power_metrics.ch1_voltage = 4.1
+
+        result = self.broker.send_telemetry(packets=[("environment", environment), ("power", power)], channel_index=3)
+
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["status"], "accepted_by_local_gateway")
+        self.assertEqual(len(self.interface.sent_data), 2)
+        self.assertEqual(self.interface.sent_data[0]["destinationId"], "^all")
+        self.assertEqual(self.interface.sent_data[0]["portNum"], 67)
+        self.assertEqual(self.interface.sent_data[0]["channelIndex"], 3)
+        self.assertFalse(self.interface.sent_data[0]["wantAck"])
+        self.assertNotIn("onResponse", self.interface.sent_data[0])
+        self.assertEqual(self.broker.get_status()["last_telemetry_result"]["status"], "accepted_by_local_gateway")
+
+    def test_send_telemetry_reports_partial_failure_without_retry(self) -> None:
+        from meshtastic.protobuf import telemetry_pb2
+
+        first = telemetry_pb2.Telemetry(time=123)
+        first.environment_metrics.temperature = 20
+        second = telemetry_pb2.Telemetry(time=123)
+        second.power_metrics.ch1_voltage = 4.1
+        self.interface.fail_data_on_call = 2
+
+        result = self.broker.send_telemetry(packets=[("environment", first), ("power", second)], channel_index=1)
+
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(len(self.interface.sent_data), 2)
+        self.assertEqual([packet["accepted"] for packet in result["packets"]], [True, False])
+        self.assertEqual(self.broker.get_status()["last_telemetry_result"]["status"], "partial")
+
     def test_ack_updates_history_without_claiming_remote_reply(self) -> None:
         self.broker.send_text(text="ping", want_ack=True)
         callback = self.interface.sent[0]["onResponse"]
@@ -150,6 +195,22 @@ class MeshtasticGatewayBrokerTests(unittest.TestCase):
         encoded = json.dumps(self.broker.list_events())
         self.assertIn('"status": "acknowledged"', encoded)
         self.assertNotIn("protobuf bytes", encoded)
+
+    def test_persistent_inbound_failure_is_visible_and_packet_can_be_retried(self) -> None:
+        sink = Mock(side_effect=[OSError("disk full"), None])
+        self.broker._inbound_sink = sink
+        packet = {
+            "id": 789, "fromId": "!a1ad6a0c", "toId": "^all", "channel": 1,
+            "decoded": {"text": "& status check"},
+        }
+        with self.assertLogs("ehn_basestation.gateways.meshtastic.broker", level="ERROR"):
+            with self.assertRaises(OSError):
+                self.publisher.publish("meshtastic.receive.text", packet=packet, interface=self.interface)
+        self.assertIn("disk full", self.broker.get_status()["inbound_error"])
+        self.publisher.publish("meshtastic.receive.text", packet=packet, interface=self.interface)
+        self.assertIsNone(self.broker.get_status()["inbound_error"])
+        self.assertEqual(sink.call_count, 2)
+        self.assertEqual(self.broker.drain_inbound_events(), [])
 
     def test_receive_routes_channel_one_group_and_direct_messages(self) -> None:
         self.publisher.publish(

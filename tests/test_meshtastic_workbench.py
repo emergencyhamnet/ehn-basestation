@@ -14,6 +14,7 @@ from ehn_basestation.app.workbench_server import (
     build_meshtastic_gateway_payload,
     list_meshtastic_recipients_payload,
     poll_meshtastic_inbound_events,
+    publish_meshtastic_telemetry_payload,
     send_meshtastic_direct_message_payload,
     send_meshtastic_group_message_payload,
     _is_group_forward_echo,
@@ -22,6 +23,7 @@ from ehn_basestation.app.workbench_server import (
 from ehn_basestation.core.contracts import DeliveryResult
 from ehn_basestation.core.events import MessageEventStore
 from ehn_basestation.gateways.meshtastic import MeshtasticGatewayAdapter
+from ehn_basestation.gateways.meshtastic.api_client import RemoteMeshtasticBroker
 from ehn_basestation.gateways.registry import GatewayRegistry
 
 
@@ -30,6 +32,8 @@ class _FakeBroker:
 
     def __init__(self) -> None:
         self.sent: list[dict[str, object]] = []
+        self.telemetry_sent: list[dict[str, object]] = []
+        self.telemetry_result: dict[str, object] | None = None
         self.inbound: list[dict[str, object]] = []
 
     def get_status(self) -> dict[str, object]:
@@ -74,6 +78,15 @@ class _FakeBroker:
             "want_ack": want_ack,
         })
         return result
+
+    def send_telemetry(self, *, packets, channel_index: int) -> dict[str, object]:
+        self.telemetry_sent.append({"packets": packets, "channel_index": channel_index})
+        return self.telemetry_result or {
+            "accepted": True,
+            "status": "accepted_by_local_gateway",
+            "packets": [{"kind": kind, "accepted": True} for kind, _ in packets],
+            "detail": "Accepted by fake local gateway.",
+        }
 
 
 class _FakeDirectoryStore:
@@ -190,6 +203,136 @@ class MeshtasticWorkbenchTests(unittest.TestCase):
         self.assertEqual(payload["gateway"]["serial_port"], "COM8")
         self.assertEqual(payload["events"][0]["text"], "reply")
         self.assertEqual(payload["details"]["device"]["firmware_version"], "test")
+
+    def test_telemetry_publication_is_disabled_by_default(self):
+        from http import HTTPStatus
+
+        self.assertFalse(self.app.settings.meshtastic_telemetry_enabled)
+        self.assertIsNone(self.app.settings.meshtastic_telemetry_channel_index)
+        status, payload = publish_meshtastic_telemetry_payload(self.app)
+
+        self.assertEqual(status, HTTPStatus.FORBIDDEN)
+        self.assertEqual(payload["status"], "disabled")
+        self.assertEqual(self.broker.telemetry_sent, [])
+
+    def test_telemetry_channel_configuration_is_range_checked(self):
+        with self.assertRaisesRegex(ValueError, 'between 0 and 7'):
+            BasestationSettings.from_env(
+                project_root=Path(self.temp_dir.name),
+                env={
+                    'BASESTATION_MESHTASTIC_TELEMETRY_ENABLED': '1',
+                    'BASESTATION_MESHTASTIC_TELEMETRY_CHANNEL_INDEX': '8',
+                },
+            )
+
+    def test_telemetry_publication_requires_configured_channel(self):
+        from dataclasses import replace
+        from http import HTTPStatus
+
+        self.app.settings = replace(self.app.settings, meshtastic_telemetry_enabled=True)
+        status, payload = publish_meshtastic_telemetry_payload(self.app)
+
+        self.assertEqual(status, HTTPStatus.CONFLICT)
+        self.assertEqual(payload["status"], "not_configured")
+        self.assertEqual(self.broker.telemetry_sent, [])
+
+    def test_telemetry_publication_uses_fresh_snapshot_and_single_broker(self):
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from http import HTTPStatus
+        import json
+
+        self.app.settings = replace(
+            self.app.settings,
+            meshtastic_telemetry_enabled=True,
+            meshtastic_telemetry_channel_index=1,
+        )
+        snapshot_path = self.app.settings.instance_root / "hardware" / "sensors.json"
+        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot_path.write_text(json.dumps({
+            "schema_version": 1,
+            "sampled_at": datetime.now(timezone.utc).isoformat(),
+            "interval_seconds": 10,
+            "measurements": {
+                "temperature_c": {"value": 20.0, "valid": True},
+                "humidity_pct": {"value": 45.0, "valid": True},
+                "pressure_hpa": {"value": 1008.0, "valid": True},
+                "pressure_temperature_c": {"value": 21.0, "valid": True},
+                "vbat_v": {"value": 4.1, "valid": True},
+                "vin_v": {"value": 5.0, "valid": True},
+                "vout_v": {"value": 5.1, "valid": True},
+                "aux_v": {"value": 0.0, "valid": True},
+            },
+        }), encoding="utf-8")
+
+        status, payload = publish_meshtastic_telemetry_payload(self.app)
+
+        self.assertEqual(status, HTTPStatus.OK)
+        self.assertTrue(payload["accepted"])
+        self.assertEqual([kind for kind, _ in self.broker.telemetry_sent[0]["packets"]], ["environment", "power"])
+        self.assertEqual(self.broker.telemetry_sent[0]["channel_index"], 1)
+        self.assertEqual(self.broker.telemetry_sent[0]["packets"][1][1].power_metrics.ch4_voltage, 0.0)
+        self.assertEqual(self.broker.sent, [])
+
+    def test_partial_telemetry_send_returns_structured_result_without_http_retry_signal(self):
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from http import HTTPStatus
+        import json
+
+        self.app.settings = replace(
+            self.app.settings,
+            meshtastic_telemetry_enabled=True,
+            meshtastic_telemetry_channel_index=1,
+        )
+        self.broker.telemetry_result = {
+            "accepted": False,
+            "status": "partial",
+            "packets": [{"kind": "environment", "accepted": True}, {"kind": "power", "accepted": False}],
+            "detail": "Do not retry automatically.",
+        }
+        snapshot_path = self.app.settings.instance_root / "hardware" / "sensors.json"
+        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot_path.write_text(json.dumps({
+            "schema_version": 1,
+            "sampled_at": datetime.now(timezone.utc).isoformat(),
+            "interval_seconds": 10,
+            "measurements": {
+                "temperature_c": {"value": 20.0, "valid": True},
+            },
+        }), encoding="utf-8")
+
+        status, payload = publish_meshtastic_telemetry_payload(self.app)
+
+        self.assertEqual(status, HTTPStatus.OK)
+        self.assertEqual(payload["status"], "partial")
+        self.assertEqual(payload["packets"][1]["accepted"], False)
+
+    def test_telemetry_publication_rejects_stale_snapshot_without_sending(self):
+        from dataclasses import replace
+        from datetime import datetime, timedelta, timezone
+        from http import HTTPStatus
+        import json
+
+        self.app.settings = replace(
+            self.app.settings,
+            meshtastic_telemetry_enabled=True,
+            meshtastic_telemetry_channel_index=1,
+        )
+        snapshot_path = self.app.settings.instance_root / "hardware" / "sensors.json"
+        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot_path.write_text(json.dumps({
+            "schema_version": 1,
+            "sampled_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+            "interval_seconds": 10,
+            "measurements": {},
+        }), encoding="utf-8")
+
+        status, payload = publish_meshtastic_telemetry_payload(self.app)
+
+        self.assertEqual(status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(payload["status"], "sensor_unavailable")
+        self.assertEqual(self.broker.telemetry_sent, [])
 
     def test_gateway_refresh_enriches_observed_sender_from_cached_node_name(self) -> None:
         details = self.broker.get_details()
@@ -343,6 +486,80 @@ class MeshtasticWorkbenchTests(unittest.TestCase):
             event_key="meshtastic-group:4",
             exclude_user_id="jane",
         )
+
+    def test_remote_inbox_retries_uncertain_group_forwarding_before_acknowledging(self) -> None:
+        remote = RemoteMeshtasticBroker("http://127.0.0.1:18097", gateway_id="meshtastic-office", display_name="Test")
+        event = {
+            "inbox_id": "abc", "event_id": "inbox-abc", "sender_endpoint": "!a1ad6a0c",
+            "message_class": "channel_message", "channel_index": 1, "text": "& check",
+        }
+        remote.drain_inbound_events = Mock(return_value=[event])
+        remote.acknowledge_inbound_event = Mock()
+        registry = GatewayRegistry()
+        registry.register(MeshtasticGatewayAdapter(broker=remote))
+        self.app.gateway_registry = registry
+        self.app.meshtastic_broker = remote
+        self.app.settings = replace(self.app.settings, meshcore_enabled=True)
+        self.app.inbound_router = SimpleNamespace(
+            _normalize_gateway_event=Mock(return_value=event),
+            ingest_inbound_text_message=Mock(return_value=SimpleNamespace(
+                classification=SimpleNamespace(conversation_scope="group", action="route"),
+            )),
+        )
+        with patch("ehn_basestation.app.workbench_server._queue_group_sms", return_value=0), \
+             patch("ehn_basestation.app.workbench_server._fanout_meshtastic_group_to_meshcore", side_effect=[
+                 {"status": "uncertain", "detail": "timeout"}, {"status": "accepted_by_local_gateway"},
+             ]) as send:
+            with self.assertRaises(RuntimeError):
+                poll_meshtastic_inbound_events(self.app)
+            remote.acknowledge_inbound_event.assert_not_called()
+            poll_meshtastic_inbound_events(self.app)
+        self.assertEqual(send.call_count, 2)
+        remote.acknowledge_inbound_event.assert_called_once_with(event)
+
+    def test_queued_meshtastic_timeout_remains_retryable(self) -> None:
+        remote = RemoteMeshtasticBroker("http://127.0.0.1:18097", gateway_id="meshtastic-office", display_name="Test")
+        remote.send_text = Mock(return_value={"accepted": False, "status": "timeout", "detail": "uncertain"})
+        gateway = MeshtasticGatewayAdapter(broker=remote)
+        item = SimpleNamespace(plaintext_body="message", endpoint_address="!abc")
+        result = gateway._dispatch_work_item(item)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["retryable"])
+
+    def test_aprs_group_forwarding_requires_local_group_channel_and_packet_id(self) -> None:
+        class _Router:
+            def _normalize_gateway_event(self, gateway_id, event, *, network):
+                return event
+
+            def ingest_inbound_text_message(self, normalized):
+                return SimpleNamespace(classification=SimpleNamespace(
+                    conversation_scope="group", action="route",
+                    target=SimpleNamespace(target_id=normalized["group_target"]),
+                ))
+
+        self.app.settings = replace(self.app.settings, aprs_rf_routing_enabled=True)
+        self.app.aprs_routing_control = SimpleNamespace(enabled=True)
+        self.app.inbound_router = _Router()
+        self.app.message_events = MessageEventStore()
+        self.broker.inbound.extend([
+            {"event_id": "1", "transport_message_id": "11", "sender_endpoint": "!a1ad6a0c",
+             "message_class": "channel_message", "channel_index": 1, "text": "hello",
+             "group_target": "meshtastic-office"},
+            {"event_id": "2", "transport_message_id": "12", "sender_endpoint": "!a1ad6a0c",
+             "message_class": "channel_message", "channel_index": 2, "text": "other channel",
+             "group_target": "meshtastic-office"},
+            {"event_id": "3", "transport_message_id": "13", "sender_endpoint": "!a1ad6a0c",
+             "message_class": "channel_message", "channel_index": 1, "text": "remote group",
+             "group_target": "remote"},
+            {"event_id": "4", "sender_endpoint": "!a1ad6a0c",
+             "message_class": "channel_message", "channel_index": 1, "text": "no packet id",
+             "group_target": "meshtastic-office"},
+        ])
+        with patch("ehn_basestation.app.workbench_server._queue_group_sms", return_value=0), \
+             patch("ehn_basestation.app.workbench_server._queue_group_aprs") as aprs:
+            poll_meshtastic_inbound_events(self.app)
+        aprs.assert_called_once()
+        self.assertEqual(aprs.call_args.kwargs["event_key"], "!a1ad6a0c:11")
 
     def test_meshtastic_group_ingress_forwards_labeled_copy_to_meshcore_once(self) -> None:
         class _Router:

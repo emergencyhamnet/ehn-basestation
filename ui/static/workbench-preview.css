@@ -1,3 +1,37 @@
+@media (max-width: 900px) {
+  body.ehn-app > header.site-banner {
+    position: static;
+  }
+}
+
+.hardware-status h3 {
+  margin: 0 0 8px;
+  font-size: 1rem;
+}
+
+.hardware-status dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+}
+
+.hardware-status dl dt,
+.hardware-status dl dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+.hardware-status dl dd {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 :root {
   --bg0: #f2efe7;
   --bg1: #fbf8f2;
@@ -617,6 +651,81 @@ body {
   color: var(--text);
   padding: 12px 13px;
   font: inherit;
+}
+
+.aprs-message-form {
+  min-width: 0;
+  margin-top: 16px;
+}
+
+.aprs-message-form input,
+.aprs-message-form textarea {
+  min-width: 0;
+  width: 100%;
+}
+
+.aprs-message-form textarea {
+  min-height: 7rem;
+  resize: vertical;
+}
+
+.aprs-observations-scroll {
+  max-height: 26rem;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.directory-details-scroll {
+  max-height: min(65vh, 60rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.directory-rule-details {
+  margin-top: 16px;
+}
+
+.directory-rule-details > summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.aprs-observations-scroll .data-table th,
+.aprs-observations-scroll .data-table td {
+  padding: 7px 8px;
+  white-space: nowrap;
+}
+
+.aprs-observations-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+
+.aprs-settings-preview-fields {
+  min-width: 0;
+  margin: 16px 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+}
+
+.aprs-settings-preview-fields input:disabled,
+.aprs-settings-preview-fields textarea:disabled,
+.aprs-settings-preview-fields select:disabled {
+  color: var(--text);
+  opacity: 1;
+}
+
+#aprsUserSettingsPreview {
+  scroll-margin-top: 210px;
+}
+
+@media (max-width: 700px) {
+  #aprsUserSettingsPreview {
+    scroll-margin-top: 16px;
+  }
 }
 
 .form-actions {

@@ -19,9 +19,24 @@ from ehn_basestation.app.authority_server import (
     save_authority_user_payload,
 )
 from ehn_basestation.app.settings import BasestationSettings
+from ehn_basestation.app.workbench_server import save_directory_user_payload
 
 
 class AuthorityServerPayloadTests(unittest.TestCase):
+    def test_directory_apis_report_missing_identity_for_verified_endpoint(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            settings = BasestationSettings.from_env(project_root=Path(temp_dir))
+            payload = {
+                "user": {"display_name": "Test Sender"},
+                "identity": {"display_name": ""},
+                "endpoints": [{"network": "APRS", "native_address": "W1ABC-3", "verified": True}],
+            }
+            for save in (save_directory_user_payload, save_authority_user_payload):
+                with self.subTest(api=save.__name__):
+                    status, result = save(settings, payload)
+                    self.assertEqual(status.value, 400)
+                    self.assertIn("Assign an EHN Identity", result["error"])
+
     def test_authority_payloads_use_separate_authority_db(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

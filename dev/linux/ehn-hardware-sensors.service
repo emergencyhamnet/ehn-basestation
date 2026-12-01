@@ -1,0 +1,15 @@
+[Unit]
+Description=EHN local HAT sensor sampler
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ehn-basestation
+Environment=PYTHONPATH=%h/ehn-basestation/src
+ExecStart=/usr/bin/python3 -m ehn_basestation.hardware.collector --snapshot %h/ehn-basestation/var/hardware/sensors.json --interval 10
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

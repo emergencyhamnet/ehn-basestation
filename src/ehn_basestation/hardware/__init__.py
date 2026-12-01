@@ -1,0 +1,1 @@
+"""Independent local hardware sampling and read-only snapshots."""

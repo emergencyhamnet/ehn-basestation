@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>APRS Gateway Setup</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">Emergency Ham Network · Standalone service</p>
+          <h1>APRS Gateway</h1>
+          <p class="intro">Configure the APRS station and manage its TCP Dire Wolf or USB Serial KISS transport. Gateway settings and radio/TNC lifecycle belong to this service, not the Basestation Workbench.</p>
+        </div>
+        <div class="header-actions">
+          <button id="refreshButton" class="button button-secondary" type="button">Refresh status</button>
+        </div>
+      </header>
+
+      <section class="status-grid" aria-label="Gateway status">
+        <article class="status-card">
+          <span class="label">Gateway service</span>
+          <strong id="serviceStatus" role="status">Checking…</strong>
+        </article>
+        <article class="status-card">
+          <span class="label">KISS modem / TNC</span>
+          <strong id="direwolfStatus">Checking…</strong>
+          <p id="direwolfDetail" class="helper"></p>
+        </article>
+        <article class="status-card">
+          <span class="label">KISS transport</span>
+          <strong id="kissStatus">Checking…</strong>
+          <p id="kissDetail" class="helper"></p>
+        </article>
+        <article class="status-card">
+          <span class="label">APRS station address</span>
+          <strong id="stationAddress">Not configured</strong>
+          <p class="helper">Callsign and SSID used as the gateway’s APRS station address.</p>
+        </article>
+        <article class="status-card">
+          <span class="label">Last received packet</span>
+          <strong id="lastPacket">Not available</strong>
+          <p id="packetCounts" class="helper">Packets: 0 · Decode errors: 0</p>
+          <p id="transportCounts" class="helper">RX frames: 0 · TX submissions: 0</p>
+          <p id="transportTiming" class="helper">No KISS write attempted.</p>
+        </article>
+      </section>
+
+      <div id="formMessage" class="notice" role="status" aria-live="polite"></div>
+      <div id="loadError" class="notice notice-error" role="alert" hidden></div>
+
+      <form id="configForm">
+        <section class="panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Station profile</p>
+              <h2>Callsign and position</h2>
+            </div>
+            <span id="identityState" class="panel-state">Not configured</span>
+          </div>
+          <div class="field-grid">
+            <label>
+              Callsign
+              <input id="callsign" name="callsign" autocomplete="off" maxlength="6" placeholder="N0CALL">
+              <span class="helper">Enter the base callsign only; set the SSID separately.</span>
+            </label>
+            <label>
+              SSID
+              <input id="ssid" name="ssid" type="number" min="0" max="15" step="1" value="0">
+              <span class="helper">Range 0–15. SSID 0 is displayed without “-0”.</span>
+            </label>
+            <label>
+              Latitude
+              <input id="latitude" name="latitude" type="number" min="-90" max="90" step="any" placeholder="e.g. 42.5">
+            </label>
+            <label>
+              Longitude
+              <input id="longitude" name="longitude" type="number" min="-180" max="180" step="any" placeholder="e.g. -71.5">
+            </label>
+            <label>
+              Configured radio frequency (MHz)
+              <input id="frequency" name="frequency_mhz" type="number" min="0" step="any" placeholder="Optional">
+              <span class="helper">Reference value; the connected analog radio is not remotely tuned.</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Position transmission</p>
+              <h2>Automatic position beacon</h2>
+            </div>
+            <span id="positionBeaconState" class="panel-state panel-state-manual">Checking...</span>
+          </div>
+          <div class="check-list">
+            <label class="check-row">
+              <input id="positionBeaconEnabled" name="position_beacon_enabled" type="checkbox">
+              <span>Transmit this station's position periodically through the selected KISS transport.</span>
+            </label>
+          </div>
+          <div class="field-grid">
+            <label>
+              Beacon interval (minutes)
+              <input id="positionBeaconInterval" name="position_beacon_interval_minutes" type="number" min="5" max="1440" step="1" value="10" disabled>
+              <span class="helper">Minimum 5 minutes.</span>
+            </label>
+            <label>
+              Position comment
+              <input id="positionBeaconComment" name="position_beacon_comment" maxlength="43" value="EHN APRS Gateway">
+              <span class="helper">Up to 43 printable ASCII characters, without quotes or backslashes. Sent only when the position beacon is enabled.</span>
+            </label>
+          </div>
+          <p class="helper wide">TCP KISS uses Dire Wolf; Serial KISS sends directly through the TNC. The first attempt is after 30 seconds, then at the configured interval.</p>
+        </section>
+
+        <section class="panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Message transmission</p>
+              <h2>APRS messages and acknowledgements</h2>
+            </div>
+            <div class="panel-state-group">
+              <span id="messageTxState" class="panel-state panel-state-manual">Messages: Checking...</span>
+              <span id="autoAckState" class="panel-state panel-state-manual">ACKs: Checking...</span>
+            </div>
+          </div>
+          <div class="check-list">
+            <label class="check-row">
+              <input id="messageTxEnabled" name="message_tx_enabled" type="checkbox">
+              <span>Allow operator-composed APRS messages to be submitted to the connected KISS modem/TNC.</span>
+            </label>
+            <label class="check-row">
+              <input id="autoAckEnabled" name="auto_ack_enabled" type="checkbox">
+              <span>Automatically ACK numbered messages after Basestation saves them.</span>
+            </label>
+          </div>
+          <p class="helper wide">These switches are independent. Operator messages can retry; automatic ACKs are direct and rate-limited, with no scheduled retries. Both require the radio checks below. Changing either switch does not require a Dire Wolf restart.</p>
+        </section>
+
+        <section class="panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">KISS connection</p>
+              <h2>Transport and device</h2>
+            </div>
+            <span id="transportState" class="panel-state">Not connected</span>
+          </div>
+          <div class="field-grid">
+            <label>
+              KISS transport
+              <select id="kissTransport" name="kiss_transport">
+                <option value="tcp">TCP KISS (Dire Wolf)</option>
+                <option value="serial">USB Serial KISS (kv4p HT or compatible TNC)</option>
+              </select>
+            </label>
+            <label id="serialPortField" hidden>
+              Serial port
+              <input id="serialPort" name="serial_port" list="serialPortOptions" maxlength="256" placeholder="COM4 or /dev/ttyUSB0">
+              <datalist id="serialPortOptions"></datalist>
+              <span class="helper">A saved hardware identifier helps reconnect after the port is re-enumerated.</span>
+            </label>
+            <label id="serialBaudrateField" hidden>
+              Baud rate
+              <input id="serialBaudrate" name="serial_baudrate" type="number" min="1" max="4000000" step="1" value="115200">
+              <span class="helper">kv4p firmware v2.0.0.0 and v2.0.0.1 use 115200 baud, 8N1, with no flow control.</span>
+            </label>
+            <label id="serialHardwareField" hidden>
+              Hardware identifier
+              <input id="serialHardwareId" name="serial_hardware_id" maxlength="512" placeholder="USB hardware identifier">
+            </label>
+            <label id="rawFrameLoggingField" hidden>
+              Raw hexadecimal frame logging
+              <select id="rawFrameLogging" name="raw_frame_logging">
+                <option value="false">Off</option>
+                <option value="true">On</option>
+              </select>
+            </label>
+          </div>
+          <div class="process-actions">
+            <button id="refreshSerialPortsButton" class="button button-secondary" type="button">Discover serial ports</button>
+            <span id="serialPortsSummary" class="helper">No serial discovery performed.</span>
+          </div>
+          <p class="helper wide">Serial KISS uses standard port-0 DATA frames. EHN writes AX.25 without an FCS; the TNC performs modulation and channel access. The kv4p <strong>Allow transmission</strong> safety state must already be enabled and persisted by the official app. A successful write means submitted to the TNC, not confirmed RF delivery.</p>
+        </section>
+
+        <section class="panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Audio and modem</p>
+              <h2>Radio audio and modem</h2>
+            </div>
+            <span class="panel-state">Dire Wolf modem</span>
+          </div>
+          <div class="field-grid">
+            <label>
+              Audio input device
+              <input id="audioDevice" name="audio_input_device" maxlength="128" placeholder="AB13X">
+              <span class="helper">Dire Wolf capture device identifier. Device discovery is not available here.</span>
+            </label>
+            <label>
+              Audio output device
+              <input id="audioOutputDevice" name="audio_output_device" maxlength="128" value="null" placeholder="null">
+              <span class="helper">Playback device for transmit audio. Use <code>null</code> to disable output; choose the radio interface’s playback device for on-air audio.</span>
+            </label>
+            <label>
+              Modem profile
+              <select id="modemProfile" name="modem_profile">
+                <option value="300-afsk">300-baud AFSK (1600/1800 Hz)</option>
+                <option value="1200-afsk" selected>1200-baud AFSK (standard APRS; validated)</option>
+                <option value="2400-qpsk">2400-baud QPSK</option>
+                <option value="4800-8psk">4800-baud 8PSK</option>
+                <option value="9600-g3ruh">9600-baud G3RUH/scrambled</option>
+                <option value="19200-g3ruh">19200-baud G3RUH/scrambled</option>
+              </select>
+              <span class="helper">Only 1200-baud AFSK is validated for this gateway. Other Dire Wolf rates require a compatible radio mode and are not yet tested.</span>
+            </label>
+            <label>
+              TX delay (10 ms units)
+              <input id="txDelay" name="tx_delay" type="number" min="0" max="255" step="1" placeholder="Dire Wolf default">
+              <span class="helper">Blank preserves Dire Wolf's default. 140 means 1.4 seconds. Stop and start Dire Wolf after saving.</span>
+            </label>
+            <label>
+              Dire Wolf executable
+              <input id="direwolfExecutable" name="direwolf_executable" maxlength="1024" placeholder="C:\Program Files\Dire Wolf\direwolf.exe">
+              <span class="helper">Full path to direwolf.exe. Start/stop controls manage only the process launched here.</span>
+            </label>
+            <label>
+              KISS host
+              <input id="kissHost" name="kiss_host" value="127.0.0.1" readonly>
+              <span class="helper">Local interface. Dire Wolf may bind this KISS port on all interfaces; restrict inbound access with the host firewall.</span>
+            </label>
+            <label>
+              KISS TCP port
+              <input id="kissPort" name="kiss_port" type="number" min="1" max="65535" step="1" value="8001">
+            </label>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Radio setup</p>
+              <h2>PTT control and hardware checks</h2>
+            </div>
+            <span class="panel-state panel-state-manual">No radio feedback</span>
+          </div>
+          <div class="field-grid">
+            <label>
+              PTT control
+              <select id="pttMode" name="ptt_mode">
+                <option value="vox">Radio VOX / cable auto-PTT (no Dire Wolf PTT line)</option>
+                <option value="serial_rts">Serial port RTS</option>
+                <option value="serial_dtr">Serial port DTR</option>
+                <option value="hamlib" disabled>CAT / Hamlib (not supported by this Windows Dire Wolf build)</option>
+                <option value="cm108" disabled>CM108/CM119 GPIO (build and interface support not confirmed)</option>
+              </select>
+              <span class="helper wide">VOX and cable auto-PTT are radio/interface behavior; Dire Wolf does not control them. Serial modes add a PTT directive to its generated config.</span>
+            </label>
+            <label id="pttSerialPortField" hidden>
+              PTT serial port
+              <input id="pttSerialPort" name="ptt_serial_port" maxlength="6" placeholder="COM3">
+              <span class="helper">Use the COM port physically connected to the radio’s PTT input.</span>
+            </label>
+          </div>
+          <p class="helper wide">CAT/Hamlib control is unavailable in the current Windows Dire Wolf build. It can be added if the radio supports CAT and the gateway moves to a Dire Wolf build with Hamlib support. The UI cannot confirm actual radio keying or read its frequency.</p>
+          <div class="check-list">
+            <label class="check-row">
+              <input id="frequencyChecked" name="radio_frequency_checked" type="checkbox">
+              <span>I manually checked that the radio is on the configured frequency.</span>
+            </label>
+            <label class="check-row">
+              <input id="pttChecked" name="ptt_vox_path_checked" type="checkbox">
+              <span>I verified the audio/PTT path for the selected control mode.</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Modem process</p>
+              <h2>Dire Wolf controls</h2>
+            </div>
+            <span id="configAppliedState" class="panel-state">Configuration not applied</span>
+          </div>
+          <p id="processSummary" class="helper wide">Set the executable and save configuration before starting Dire Wolf.</p>
+          <div class="process-actions">
+            <button id="startDirewolfButton" class="button button-primary" type="button">Start Dire Wolf</button>
+            <button id="stopDirewolfButton" class="button button-secondary" type="button">Stop Dire Wolf</button>
+          </div>
+          <p class="helper wide">These controls apply only to TCP KISS. Saving changes while Dire Wolf is running does not alter that active process. Serial KISS reconnects automatically when the configured device is present.</p>
+        </section>
+
+        <footer class="form-actions">
+          <button id="validateButton" class="button button-secondary" type="button">Validate settings</button>
+          <button id="saveButton" class="button button-primary" type="submit">Save gateway settings</button>
+        </footer>
+      </form>
+
+      <section class="panel" aria-labelledby="transmitLogTitle">
+        <div class="panel-heading">
+          <div><p class="eyebrow">Dire Wolf and gateway</p><h2 id="transmitLogTitle">Outgoing traffic</h2></div>
+          <span id="transmitLogState" class="panel-state">Checking…</span>
+        </div>
+        <p class="helper wide">Gateway events show message attempts, ACK outcomes and automatic ACK handoffs across restarts; they are never replayed. A successful KISS write does not confirm RF transmission or APRS acknowledgement. Dire Wolf console history can include beacons, but applies only to TCP KISS.</p>
+        <p id="transmitLogSummary" class="helper wide"></p>
+        <h3>Gateway transmit events</h3>
+        <div class="table-wrap"><table class="packet-log">
+          <thead><tr><th scope="col">Recorded</th><th scope="col">Kind</th><th scope="col">To</th><th scope="col">Message</th><th scope="col">ID</th><th scope="col">Attempts</th><th scope="col">Status</th></tr></thead>
+          <tbody id="outgoingMessageRows"><tr><td colspan="7">No gateway events recorded yet.</td></tr></tbody>
+        </table></div>
+        <h3>Dire Wolf outgoing frame history</h3>
+        <div class="table-wrap"><table class="packet-log">
+          <thead><tr><th scope="col">Frame as recorded (newest first; time unavailable)</th></tr></thead>
+          <tbody id="transmitLogRows"><tr><td>No outgoing frames recorded yet.</td></tr></tbody>
+        </table></div>
+      </section>
+
+      <section class="panel" aria-labelledby="packetLogTitle">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">KISS / Dire Wolf receive log</p>
+            <h2 id="packetLogTitle">Live packet log</h2>
+          </div>
+          <span id="packetLogState" class="panel-state">Checking…</span>
+        </div>
+        <p class="helper wide">Every received KISS packet, newest first. Serial KISS displays the decoded TNC2/APRS packet alongside AX.25/APRS fields; raw AX.25 hex remains available for diagnostics, and invalid frames are shown as decode errors. TCP KISS retains Dire Wolf's receive-level CSV diagnostics. Transmitted packets are not listed here.</p>
+        <div class="process-actions">
+          <label class="check-row"><input id="packetLogAutoRefresh" type="checkbox" checked> Auto-refresh every 3 seconds</label>
+          <button id="packetLogRefreshButton" class="button button-secondary" type="button">Refresh log</button>
+        </div>
+        <p id="packetLogSummary" class="helper wide"></p>
+        <div class="table-wrap">
+          <table class="packet-log">
+            <thead>
+              <tr>
+                <th scope="col">Time</th>
+                <th scope="col">Source</th>
+                <th scope="col">Heard via</th>
+                <th scope="col">Level</th>
+                <th scope="col">Type</th>
+                <th scope="col">Details</th>
+              </tr>
+            </thead>
+            <tbody id="packetLogRows">
+              <tr><td colspan="6">No packets logged yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <p class="footer-note">The generated Dire Wolf profile includes the selected modem and PTT settings. Radio frequency remains a manual radio setting. The optional position beacon transmits only when enabled in the saved configuration.</p>
+    </main>
+  </body>
+</html>

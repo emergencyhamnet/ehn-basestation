@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from ehn_basestation.core.events import MessageEvent, MessageEventStore, utc_now_iso
@@ -163,9 +163,10 @@ class PresenceService:
             return None
         if only_if_newer and observed_at:
             current = self._delivery_store.get_user_presence(entry.user.user_id)
-            if current is not None and _iso_to_dt(current.last_seen_at) is not None:
-                incoming = _iso_to_dt(observed_at)
-                if incoming is not None and incoming <= _iso_to_dt(current.last_seen_at):
+            current_at = parse_presence_timestamp(current.last_seen_at) if current is not None else None
+            if current_at is not None:
+                incoming = parse_presence_timestamp(observed_at)
+                if incoming is not None and incoming <= current_at:
                     return None
         return self.observe_user(
             user_entry=entry,
@@ -244,11 +245,14 @@ class PresenceService:
         return fallback_id, fallback_address
 
 
-def _iso_to_dt(value: str | None) -> datetime | None:
+def parse_presence_timestamp(value: str | None) -> datetime | None:
     text = str(value or "").strip()
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+        if text.lstrip("+-").replace(".", "", 1).isdigit():
+            return datetime.fromtimestamp(float(text), tz=timezone.utc)
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
         return None

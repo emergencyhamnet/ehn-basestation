@@ -4,24 +4,29 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ehn-basestation"
-version = "0.1.0a0"
+version = "0.1.0a3"
 description = "Transport-neutral Emergency Ham Network basestation"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["pyserial>=3.5,<4"]
 
 [project.optional-dependencies]
+hardware = ["smbus2==0.4.3"]
 meshtastic = ["meshtastic==2.7.7", "protobuf>=7.36.2,<8"]
 meshcore-usb = ["meshcore==2.3.15"]
 
 [project.scripts]
 ehn-basestation = "ehn_basestation.app.cli:main"
 ehn-meshcore-usb-gateway = "ehn_basestation.gateways.meshcore.usb_gateway:main"
+ehn-aprs-gateway-ui = "ehn_aprs_gateway.server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ehn_aprs_gateway = ["web/*"]

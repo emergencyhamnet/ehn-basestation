@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>EHN Basestation Operator Workbench</title>
   <link rel="stylesheet" href="/emergencyham-ui-style.css">
-  <link rel="stylesheet" href="/workbench-preview.css?v=20260913-grammar-sinks">
+  <link rel="stylesheet" href="/workbench-preview.css?v=20261110-aprs-settings-preview1">
 </head>
 <body class="ehn-app">
   <header class="site-banner ehn-header">
@@ -26,6 +26,7 @@
       <button class="nav-item nav-item-active" type="button" data-screen="messages">Messages</button>
       <button class="nav-item" type="button" data-screen="meshcoreGateway">MeshCore Gateway</button>
       <button class="nav-item" type="button" data-screen="meshtasticGateway">Meshtastic Gateway</button>
+      <button class="nav-item" type="button" data-screen="aprsGateway">APRS Gateway</button>
       <button class="nav-item" type="button" data-screen="smsGateway">SMS Gateway</button>
       <button class="nav-item" type="button" data-screen="directory">Directory</button>
       <button class="nav-item" type="button" data-screen="basestation">Basestation</button>
@@ -62,12 +63,23 @@
             <dd id="railMeshtasticStatus">Unknown</dd>
           </div>
           <div>
+            <dt>APRS RF</dt>
+            <dd id="railAprsRfStatus">Checking</dd>
+          </div>
+          <div>
             <dt>SMS Gateway</dt>
             <dd id="railSmsStatus">Unknown</dd>
           </div>
         </dl>
       </section>
 
+      <section class="rail-status hardware-status" aria-labelledby="hardwareTitle">
+        <h3 id="hardwareTitle">Local Sensors</h3>
+        <p id="hardwareStatus" class="panel-meta" role="status">Checking sampler</p>
+        <dl id="hardwareReadings"></dl>
+        <p id="hardwareFreshness" class="panel-meta"></p>
+        <p class="panel-meta">Voltages nominal, not calibrated</p>
+      </section>
       <div id="railDetailStack" class="rail-detail-stack"></div>
     </aside>
 
@@ -96,6 +108,6 @@
     <div id="eventProcessChip" class="event-chip">Process: unknown</div>
     <div id="eventWarningChip" class="event-chip event-chip-warn">Windows workbench not connected yet</div>
   </footer>
-  <script src="/workbench-preview.js?v=20261011-ehn-identity-assignment"></script>
+  <script src="/workbench-preview.js?v=20261129-aprs-routing-control"></script>
 </body>
 </html>

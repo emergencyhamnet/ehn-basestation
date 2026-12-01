@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime, timezone
+import logging
 import re
 from threading import Event, RLock, Thread, current_thread
 from time import monotonic
@@ -23,6 +24,7 @@ class MeshtasticGatewayBroker:
         interface_factory: Callable[[str], Any] | None = None,
         publisher: Any | None = None,
         reconnect_seconds: float = 5.0,
+        inbound_sink: Callable[[dict[str, Any]], object] | None = None,
     ) -> None:
         self.gateway_id = str(gateway_id).strip()
         self.display_name = str(display_name).strip() or self.gateway_id
@@ -30,6 +32,8 @@ class MeshtasticGatewayBroker:
         self.group_channel_index = max(0, int(group_channel_index))
         self._interface_factory = interface_factory
         self._publisher = publisher
+        self._inbound_sink = inbound_sink
+        self._inbound_error: str | None = None
         self._reconnect_seconds = max(0.1, float(reconnect_seconds))
         self._lock = RLock()
         self._stop_event = Event()
@@ -45,6 +49,7 @@ class MeshtasticGatewayBroker:
         self._live_nodes: dict[str, dict[str, Any]] = {}
         self._seen_packet_ids: set[str] = set()
         self._seen_packet_order: deque[str] = deque(maxlen=500)
+        self._last_telemetry_result: dict[str, Any] | None = None
 
     def start(self) -> None:
         with self._lock:
@@ -87,12 +92,14 @@ class MeshtasticGatewayBroker:
                 "connected": self._connected,
                 "status": self._status,
                 "error": self._error,
+                "inbound_error": self._inbound_error,
                 "node_id": node_id,
                 "node_name": node_name,
                 "short_name": short_name,
                 "group_channel_index": self.group_channel_index,
                 "group_channel_ready": self._connected,
                 "last_event_at": self._events[-1].get("event_utc") if self._events else None,
+                "last_telemetry_result": dict(self._last_telemetry_result) if self._last_telemetry_result else None,
             }
 
     def list_events(self, *, limit: int = 50) -> list[dict[str, Any]]:
@@ -216,6 +223,68 @@ class MeshtasticGatewayBroker:
             "detail": "Message accepted by the local Meshtastic client; RF delivery is not confirmed.",
             "transport_message_id": event["transport_message_id"],
         }
+
+    def send_telemetry(
+        self,
+        *,
+        packets: list[tuple[str, Any]],
+        channel_index: int,
+    ) -> dict[str, Any]:
+        if not packets:
+            return {"accepted": False, "status": "rejected", "packets": [], "detail": "No valid telemetry fields are available."}
+        results: list[dict[str, Any]] = []
+        with self._lock:
+            interface = self._interface if self._connected else None
+            if interface is None:
+                return {"accepted": False, "status": "unavailable", "packets": [], "detail": "Meshtastic gateway is not connected."}
+            for kind, packet in packets:
+                try:
+                    sent = interface.sendData(
+                        packet,
+                        destinationId="^all",
+                        portNum=67,
+                        wantAck=False,
+                        channelIndex=int(channel_index),
+                    )
+                except Exception as exc:
+                    results.append({"kind": kind, "accepted": False, "status": "failed", "detail": str(exc)})
+                    break
+                message_id = getattr(sent, "id", None)
+                if isinstance(sent, dict):
+                    message_id = sent.get("id", message_id)
+                result = {
+                    "kind": kind,
+                    "accepted": True,
+                    "status": "accepted_by_local_gateway",
+                    "transport_message_id": str(message_id) if message_id is not None else None,
+                }
+                results.append(result)
+                self._append_event({
+                    "event_type": "telemetry_tx",
+                    "direction": "sent",
+                    "network": "meshtastic",
+                    "gateway_id": self.gateway_id,
+                    "destination_id": "^all",
+                    "channel_index": int(channel_index),
+                    "telemetry_kind": kind,
+                    "status": "accepted_by_local_gateway",
+                    "transport_message_id": result["transport_message_id"],
+                    "event_utc": utc_now_iso(),
+                })
+
+        accepted_count = sum(bool(result["accepted"]) for result in results)
+        accepted = accepted_count == len(packets)
+        status = "accepted_by_local_gateway" if accepted else "partial" if accepted_count else "failed"
+        response = {
+            "accepted": accepted,
+            "status": status,
+            "packets": results,
+            "detail": "Local Meshtastic client accepted telemetry; RF reception is not confirmed." if accepted
+            else "Telemetry send was partial or failed; do not retry automatically.",
+        }
+        with self._lock:
+            self._last_telemetry_result = {**response, "event_utc": utc_now_iso()}
+        return response
 
     def _run(self) -> None:
         try:
@@ -373,7 +442,19 @@ class MeshtasticGatewayBroker:
             }
             self._append_event(event)
             if text and sender_id and (not broadcast or is_group):
-                self._inbound.append(dict(event))
+                if self._inbound_sink is None:
+                    self._inbound.append(dict(event))
+                else:
+                    try:
+                        self._inbound_sink(dict(event))
+                    except Exception as exc:
+                        self._inbound_error = str(exc)
+                        if packet_id:
+                            self._seen_packet_ids.discard(packet_id)
+                            self._seen_packet_order.remove(packet_id)
+                        logging.getLogger(__name__).exception("Could not persist Meshtastic inbound event")
+                        raise
+                    self._inbound_error = None
 
     def _on_log_line(self, *, line: str, interface: Any) -> None:
         del interface

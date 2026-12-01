@@ -38,8 +38,11 @@ Do not expose the unauthenticated, non-TLS workbench to the public internet.
 | `8105` | Windows Authority Console, loopback-only by default. | `dev/windows/start-authority-console.ps1` or its CLI `--host` / `--port` arguments. Keep it on `127.0.0.1` unless you have deliberately secured it. |
 | `<pi-ip>:7463` | Network gateway link to the Pi-port MeshCore runtime. | `BASESTATION_MESHCORE_LINK_ENDPOINT` in the field-station profile. The associated Pi web UI commonly uses port `8099` in `BASESTATION_MESHCORE_BASE_URL`. |
 | `127.0.0.1:7465` | Loopback gateway link to the separate MeshCore USB companion service, on the same computer. | `BASESTATION_MESHCORE_LINK_ENDPOINT`; the Pi USB service port is set in its generated user service. It is not the Pi-port gateway's `7463`. |
+| `127.0.0.1:18097` | Optional standalone Meshtastic gateway API. | `BASESTATION_MESHTASTIC_GATEWAY_URL` and the separate gateway's `--port`; loopback only. |
+| `127.0.0.1:18099` | Standalone APRS Gateway API and setup UI by default. | `BASESTATION_APRS_RF_GATEWAY_URL`; explicit trusted-LAN access is optional and unauthenticated. |
 | `7462`, `7464`, `7466` | Station-link/peer replication experiment ports in the example profiles. | `EHN_BASESTATION_LINK_PORT`, `EHN_BASESTATION_PEER_HOST`, and `EHN_BASESTATION_PEER_PORT`. Change only when configuring that station-link topology; keep ports distinct on one host. |
-| `COM8` or `/dev/serial/by-id/...` | USB serial device path for Meshtastic or MeshCore. These are device names, not network ports. | `BASESTATION_MESHTASTIC_SERIAL_PORT` in Windows profile; Pi device paths are selected by the installer and referenced by generated services. |
+| `8001` | Dire Wolf KISS TCP interface for the optional APRS RF receiver. | `BASESTATION_APRS_RF_KISS_PORT`; the EHN receiver connects to `127.0.0.1`. Dire Wolf may listen on all interfaces, so restrict inbound access with the host firewall before enabling it. |
+| `COM8` or `/dev/serial/by-id/...` | USB serial device path for Meshtastic, MeshCore, or a Serial KISS TNC. These are device names, not network ports. | `BASESTATION_MESHTASTIC_SERIAL_PORT` for Meshtastic; the APRS kv4p/TNC port is selected in the standalone APRS Gateway config/UI, not the Basestation profile. Prefer a stable hardware identity when ports can be re-enumerated. |
 
 The Android phone in USB/ADB mode uses phone-local `127.0.0.1:18098`, forwarded to the Pi or
 Windows host by ADB. In network mode, the phone instead connects to
@@ -54,7 +57,12 @@ allow the connection. The phone and basestation must use the same
 | Set this station's identity | `EHN_BASESTATION_STATION_NAME`, `EHN_BASESTATION_STATION_ID`, `EHN_BASESTATION_STATION_ROLE` | Give each independent station a unique ID. This is especially important when cloning or configuring `field2`. |
 | Point at the MeshCore gateway | `BASESTATION_MESHCORE_LINK_CARRIER`, `BASESTATION_MESHCORE_LINK_ENDPOINT`, `BASESTATION_MESHCORE_BASE_URL` | For Pi-port MeshCore, use the Pi's reachable LAN address and gateway port. For the USB companion gateway, use loopback on the same host. Enable with `BASESTATION_MESHCORE_ENABLED`. |
 | Select Meshtastic USB radio | `BASESTATION_MESHTASTIC_SERIAL_PORT` | Windows example: `COM8`. Linux: use the stable `/dev/serial/by-id/` path. Set `BASESTATION_MESHTASTIC_ENABLED=1` and check the configured group channel index against the radio. |
+| Select standalone Meshtastic | `BASESTATION_MESHTASTIC_GATEWAY_URL` | Empty by default, using the embedded broker. A loopback URL selects the separately started gateway; preserve its inbox and ensure exactly one serial owner. See [Pi standalone setup](dev/linux/README.md#optional-standalone-meshtastic-gateway). |
 | Connect Android SMS/RCS | `BASESTATION_SMS_ENABLED`, `BASESTATION_SMS_ANDROID_AUTH_TOKEN` | Pi installer generates a fresh random token. For a manual profile, use Python `secrets.token_urlsafe(32)`, then enter the same value in EHN Relay Link's **Gateway auth token** field. This bearer token authenticates but does not encrypt HTTP; use USB/ADB or a trusted LAN. Never use `change-me` for a live station. |
+| Configure APRS station identity/location | Standalone APRS Gateway setup UI and its private configuration | Configure the gateway callsign/SSID, coordinates, frequency and radio/transmit settings there. The legacy `BASESTATION_APRS_RF_*` station fields do not configure the standalone gateway. |
+| Connect APRS RF through the standalone gateway | `BASESTATION_APRS_RF_ENABLED`, `BASESTATION_APRS_RF_GATEWAY_URL` | Disabled by default. Point the Basestation at the loopback APRS Gateway API. The gateway owns transport selection: TCP KISS/Dire Wolf or USB Serial KISS (kv4p HT/compatible TNC), plus operator message and ACK transmission. The Basestation consumes observations and never opens a KISS transport directly. Configure serial 115200 8N1 in the APRS Gateway UI. See [APRS radio status and setup](dev/current-status-and-aprs.md) and [APRS Gateway setup](dev/aprs-gateway-ui.md). |
+| Enable bidirectional APRS routing | `BASESTATION_APRS_RF_ROUTING_ENABLED` | Off by default. Sets the initial state; the Workbench button's last setting overrides it on restart. Disabling holds queued work but does not stop gateway retries, operator messages, ACKs, or beacons. Experimental. |
+| Allow LAN APRS routing control | `BASESTATION_APRS_RF_ROUTING_LAN_CONTROL_ENABLED` | Off by default. Enables the routing button on a LAN-bound Workbench. There is no authentication; anyone who can reach the Workbench can change routing. Use only on a trusted network. |
 | Move local databases or logs | `BASESTATION_DIRECTORY_DB_PATH`, `EHN_BASESTATION_AUTHORITY_DIRECTORY_DB_PATH`, `EHN_BASESTATION_REGISTRY_DB_PATH`, `EHN_BASESTATION_DELIVERY_DB_PATH`, `EHN_BASESTATION_LOG_ROOT` | Parent directories must be writable by the service user. Back up databases before moving them; do not point two live stations at the same delivery database. |
 | Change delivery maintenance cadence | `EHN_BASESTATION_MAINTENANCE_INTERVAL_SECONDS` | `0` disables the periodic maintenance/redispatch worker. |
 
@@ -70,7 +78,9 @@ The example profile files contain further comments and paths:
    service must be on the same host as its client.
 2. Restart the affected process. On Windows, stop and rerun its launcher. On Pi, use
    `systemctl --user restart ehn-basestation` for profile changes; restart
-   `ehn-meshcore-usb` or `ehn-android-usb` too if their device or port settings changed.
+   `ehn-meshcore-usb`, `ehn-meshtastic-gateway`, or `ehn-android-usb` too if their
+   applicable device or port settings changed. Stop the old Meshtastic owner before starting
+   the new one when switching between embedded and standalone modes.
 3. Check the gateway status in the Workbench and verify with a low-risk test. Local gateway
    acceptance does not prove that a radio recipient received the message.
 

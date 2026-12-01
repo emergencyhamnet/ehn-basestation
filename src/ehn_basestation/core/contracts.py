@@ -24,7 +24,11 @@ class DeliveryResult:
     transport_message_id: str | None = None
 
 
-class GatewayAdapter(Protocol):
+class DirectedPrivateSender(Protocol):
+    def send_directed_private(self, request: DirectedPrivateDeliveryRequest) -> DeliveryResult: ...
+
+
+class GatewayAdapter(DirectedPrivateSender, Protocol):
     @property
     def gateway_id(self) -> str: ...
 
@@ -34,5 +38,3 @@ class GatewayAdapter(Protocol):
     def get_status(self) -> dict[str, Any]: ...
 
     def list_inbound_events(self, *, limit: int = 50, cursor: str | None = None) -> list[dict[str, Any]]: ...
-
-    def send_directed_private(self, request: DirectedPrivateDeliveryRequest) -> DeliveryResult: ...

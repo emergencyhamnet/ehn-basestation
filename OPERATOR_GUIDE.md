@@ -1,6 +1,6 @@
 # EHN Basestation Operator Guide
 
-**Audience:** operators of the October 2026 local-directory alpha.
+**Audience:** operators of the 0.1.0 Alpha 3 local-directory candidate.
 
 For which profile files, addresses, ports, and USB paths to edit, see the
 [Configuration Guide](CONFIGURATION_GUIDE.md). Installation procedures are in
@@ -19,27 +19,29 @@ and audit. Gateways provide transport access; they do not share a radio or USB c
 
 ```text
 Android phone --USB/ADB reverse--> Pi basestation + bundled Operator Workbench
-                                      |-- Meshtastic USB node
-                                      |-- external MeshCore USB companion via gateway service
+                                      |-- Meshtastic broker or separate gateway
+                                      |-- MeshCore gateway link
+                                      |-- standalone APRS RF gateway
                                       `-- local SQLite directory and delivery queue
 
-Separate: Pi-port/HAT MeshCore runtime and its native UI
+MeshCore can use the separate Pi-port/HAT runtime or a USB companion service.
 Not connected in this alpha: Windows Main Directory
 ```
 
 | Component | Operator role | Fresh Pi address/state |
 |---|---|---|
 | Basestation + Workbench | Local routing, policy, queues, local directory, Android API and operator UI | `http://<pi-LAN-address>:18098/` |
-| External MeshCore gateway | Owns the Heltec companion serial port and exposes gateway-link API | Loopback `127.0.0.1:7465` |
-| Meshtastic gateway | Basestation-owned serial broker for RAK4631 | Stable USB by-id path; group channel index `1` |
+| MeshCore gateway | Separate Pi-port/HAT runtime or USB companion service | Pi-port `127.0.0.1:7463` when colocated, or USB gateway `127.0.0.1:7465` |
+| Meshtastic gateway | Embedded broker by default; optional separate serial-owning service | Stable USB by-id path; group channel index `1` |
+| APRS RF gateway | Separate KISS transport, radio protocol, operator sends and ACKs | Gateway API/UI `http://127.0.0.1:18099/`; optional trusted-LAN access |
 | Android SMS/RCS | Captures phone SMS/RCS, polls outbound SMS, sends and reports completion | ADB reverse phone `127.0.0.1:18098` to Pi port `18098` |
 | Local directory | Station-local users, identities, policies and endpoints | Pi-local SQLite under `var/stations/local/` |
 | Main Directory | Not linked to this island alpha | No authority network connection |
-| Pi-port/HAT MeshCore | Separate normal node and native UI | Not installed on the fresh Pi SD |
+| Pi-port/HAT MeshCore | Separate runtime and native UI | Optional; not installed by the USB-companion installer |
 
 Use a supported 64-bit Raspberry Pi OS installation and confirm the Pi's current LAN address
-on its network. Connect one external MeshCore USB companion and one Meshtastic USB radio; use
-their stable `/dev/serial/by-id/` paths rather than changing `/dev/ttyACM*` numbers. The radios
+on its network. For USB radios use stable `/dev/serial/by-id/` paths rather than changing
+`/dev/ttyACM*` numbers; a Pi-port/HAT MeshCore runtime is an alternative to the USB companion. The radios
 must be separate devices with one process owner each.
 
 ## Delivery Evidence
@@ -56,20 +58,28 @@ zero-hop advert does not guarantee that a neighbor received it.
 
 ## Start, Stop And Status
 
-The Pi uses these user services:
+The USB-companion installer creates these user services:
 
 ```bash
 systemctl --user status ehn-basestation ehn-meshcore-usb ehn-android-usb --no-pager
 ```
 
-Meshtastic runs inside the basestation service; it has no separate service. Restart only the
-affected process where possible:
+Meshtastic is embedded by default. An installation configured for the optional separate
+gateway also has `ehn-meshtastic-gateway`; a separately installed APRS Gateway may have
+`ehn-aprs-gateway`. Inspect the Basestation tab's read-only local service and boot states.
+These are local observations, not proof that a remote gateway runs on this host. Restart only
+the affected service where possible:
 
 ```bash
 systemctl --user restart ehn-basestation
 systemctl --user restart ehn-meshcore-usb
 systemctl --user restart ehn-android-usb
 ```
+
+For the optional standalone services, use `systemctl --user status ehn-meshtastic-gateway
+ehn-aprs-gateway --no-pager` and restart only the service requiring attention. A Pi-port/HAT
+runtime may use system rather than user services. Never run embedded and standalone
+Meshtastic owners against the same serial port.
 
 Logs:
 
@@ -78,6 +88,8 @@ journalctl --user -u ehn-basestation -n 100 --no-pager
 journalctl --user -u ehn-meshcore-usb -n 100 --no-pager
 journalctl --user -u ehn-android-usb -n 100 --no-pager
 ```
+
+For standalone gateways, inspect their corresponding user-service journals as well.
 
 Useful read-only checks:
 
@@ -88,14 +100,14 @@ adb reverse --list
 ls -l /dev/serial/by-id/
 ```
 
-The UI pages are **Messages**, **MeshCore Gateway**, **Meshtastic Gateway**, **SMS Gateway**,
+The UI pages are **Messages**, **MeshCore Gateway**, **Meshtastic Gateway**, **APRS Gateway**, **SMS Gateway**,
 **Directory**, and **Basestation**. Check each transport's own status and activity. The
 Workbench is bundled with the basestation process; there is no separate UI service.
 
 ### Reboot Startup
 
-User-service lingering is currently **not enabled**. Services run in the current login session,
-but unattended reboot startup is not yet verified. An administrator must run this on the Pi
+Unattended startup requires enabled service units and user-service lingering. If lingering is
+not enabled, an administrator must run this on the Pi
 (enter the sudo password in its terminal, never in chat):
 
 ```bash
@@ -106,14 +118,19 @@ Verify `loginctl show-user "$USER" -p Linger` reports `yes`, then schedule a reb
 all services and radios recover. Until that test passes, do not assume the station auto-starts
 after power loss.
 
+On the tested Pi, the user services started after a cold start, but the Meshtastic node did not
+reconnect automatically and required intervention. Check the gateway's connection, not just
+whether its service is active. Start or restart the Relay Link app after the Pi restarts and
+check the phone link before relying on SMS/RCS forwarding.
+
 ## Radio And Phone Setup
 
 Provision radio channels, keys and region-compliant settings in the devices' native applications.
 The basestation does not configure radio settings. Confirm receivers are powered and listening
 on the intended channel/key. Only one process may own each USB radio.
 
-The MeshCore gateway uses the external USB node. Its cached battery reading belongs to that node,
-not the Pi/HAT. Live Pi/HAT battery/environmental acquisition is not implemented here.
+The MeshCore USB gateway's cached battery reading belongs to the external node, not the Pi/HAT.
+Optional local HAT sampling is independent; see [Local HAT Sensors](dev/linux/hardware-sensors.md).
 
 For Android, the user service maintains ADB reverse mapping `tcp:18098` to `tcp:18098` while the
 authorized phone is present. The app must use **USB development (ADB)** and port `18098`; grant
@@ -141,7 +158,7 @@ same local database. The Main Directory/authority console is not connected; loca
 submit to or promote users in Main Directory.
 
 - **User ID:** canonical target used after `@`.
-- **Identity Label:** EHN routing/display identity.
+- **EHN Identity:** assigned EHN routing/display identity.
 - **Identity Type:** e.g. `USER`, `DEVICE`, `STATION`.
 - **Display Name:** readable person/device name.
 - **Gateway endpoint:** actual transport address: SMS phone number, MeshCore public key or
@@ -156,6 +173,8 @@ letter case. The displayed identity spelling is preserved; only lookup is case-i
 Unknown senders who send valid addressed traffic may receive a local provisional record in
 `observed` status. Its endpoint state is `Observed` while disabled, `Enabled` after local opt-in,
 and `Verified` after an operator verifies the association; verification also enables the endpoint.
+Verification requires an assigned EHN Identity; a generated observed-user ID alone does not
+qualify. Verification is an operator assertion, not radio authentication.
 The inbound message continues through normal destination routing. An enabled, locally observed
 Meshtastic endpoint can receive direct messages while its user remains observed, subject to
 messaging-mode rules; this does not add the user to group fanout. For SMS group fanout, both
@@ -164,8 +183,10 @@ enabled SMS endpoint. `inactive` users remain excluded. Discovery alone does not
 endpoint. The picker shows `Observed`, the advertised radio name when available, and the node
 address, not the generated record ID as an EHN identity. Main standing is separate (`Not
 submitted`, `Pending Main`, or `Central`); local-to-Main
-submission is not implemented in this alpha. A plain `register` does not create a provisional
-record. When an operator assigns an EHN identity to an observed user, that identity appears in
+submission is not implemented in this alpha. On SMS and mesh, a plain `register` does not create
+a provisional record. Opt-in APRS registration can create a pending request requiring manual
+approval; see [APRS registration](dev/aprs-gateway-ui.md#aprs-registration-trial). When an
+operator assigns an EHN identity to an observed user, that identity appears in
 the Directory list and details even though the record retains its original provisional creation
 policy. Name-only
 RCS observations go into RCS Visible Name, without a fabricated SMS address. The editor and
@@ -186,7 +207,7 @@ Meshtastic gateway view also enriches matching generic observed directory record
 resending traffic. If the radio has not learned a sender's node name, it remains unknown until
 node information arrives. Neither network's advertised name promotes or verifies a user.
 
-Group SMS copies go only to active members with `GROUP` or `BOTH` mode and an enabled SMS
+Group SMS copies go to active or observed users with `GROUP` or `BOTH` mode and an enabled SMS
 endpoint; the originating sender is excluded. “Recently Heard Users” is activity, not the full
 Directory list. Directory changes and observed activity can take a short time to appear.
 
@@ -234,9 +255,11 @@ advertised node name; if neither can be resolved, they identify the source netwo
 sender. MeshCore group packets may carry only a `radio name: message` string; a unique cached
 contact name can resolve its key to the assigned EHN identity. Ambiguous names remain unknown.
 This is display attribution, not authenticated sender identity or an authorization rule.
-Disconnected radio group sends are reported failed, not stored for automatic
-retransmission. Echo suppression is bounded to 200 in-memory transport/channel/text entries for
-five minutes; it resets on service restart.
+Disconnected radio group sends are generally reported failed, not stored for automatic
+retransmission. The optional standalone Meshtastic gateway retains inbound messages until
+processed and retries uncertain forwarding; retries can result in duplicates. Echo suppression
+is bounded to 200 in-memory transport/channel/text entries for five minutes; it resets on
+service restart.
 
 ### MeshCore zero-hop advert
 
@@ -252,6 +275,14 @@ logs. The alpha's configured group channel is index `1`. Direct sends require a 
 Meshtastic endpoint. Provision keys/channels using the official app; matching channel names do
 not prove matching encryption keys. The panel distinguishes directory identity/type from radio
 display name/address; unresolved nodes are not assigned an EHN identity.
+
+### APRS RF panel
+
+The standalone APRS Gateway owns KISS, APRS message/ACK transmission and retry settings.
+Basestation routing and registration are separately opt-in. The Directory owns identity and
+endpoint policy; ordinary observations do not establish verified users. A numbered APRS ACK
+confirms protocol receipt, not onward forwarding or human delivery. See
+[APRS Gateway setup](dev/aprs-gateway-ui.md) for transmit switches, LAN access and limits.
 
 ## Security, Data And Recovery
 
@@ -271,9 +302,10 @@ released. The previous SD remains the hardware rollback option.
 | Symptom | First checks |
 |---|---|
 | Workbench unavailable | `systemctl --user status ehn-basestation`; confirm Pi LAN address and port `18098`. |
-| MeshCore disconnected | Check `ehn-meshcore-usb`, by-id path, and exclusive USB ownership. |
-| Meshtastic disconnected | Check the RAK4631 by-id path and basestation logs; one serial owner only. |
-| SMS waiting/offline | `adb devices -l`, `adb reverse --list`, app USB mode/port, then Test Link and bearer token. |
+| MeshCore disconnected | Check the configured Pi-port or `ehn-meshcore-usb` service and its link/device. |
+| Meshtastic disconnected | Check its by-id path and the embedded Basestation or standalone gateway journal; one serial owner only. A cold-start serial lock was observed on the tested node; check the gateway after restarting the node and restart the gateway if needed. |
+| APRS disconnected | Check the standalone gateway service, KISS transport and radio configuration. |
+| SMS waiting/offline | Start the Relay Link app, then check `adb devices -l`, `adb reverse --list`, app USB mode/port, Test Link and bearer token. |
 | ADB `unauthorized` | Unlock phone and accept its debugging prompt. |
 | ADB `no permissions` | Install Android udev rules and reconnect; don't run gateways as root. |
 | Unknown direct target | Check exact local User ID/identity/endpoints; no name guessing. |
@@ -284,11 +316,10 @@ released. The previous SD remains the hardware rollback option.
 
 ## Acceptance Status And Limits
 
-The operator reports sampled manual path types passing, but not every device-to-device pair;
-response and directory-refresh latency remain an open issue. The fresh Pi package/profile and
-user services are installed, and current gateway/ADB connections have been observed. Still
-required: enter/test the Pi token on the phone after reboot, enable user lingering and verify
-startup without login, reboot/reconnect recovery, validate each real direct/group recipient path,
-no-internet operation, and record human receipt separately. No Main Directory access, telemetry
-fanout, verified-sender-only gate, email fallback, general radio-to-radio group relay, or released
-Pi image is claimed.
+Sampled APRS direct and group forwarding has passed operator testing, but not every transport
+pair or hardware configuration has been qualified. A cold start brought up the Pi services,
+but Meshtastic required intervention and the Relay Link app needed starting. The operator
+reported that queued messages forwarded after the phone link returned. Fully unattended
+cold-start recovery and fresh post-split Meshtastic direct/group RF tests remain outstanding.
+Confirm no-internet operation and human receipt separately. No Main Directory connection,
+verified-sender-only gate, email fallback, or released Pi image is claimed.

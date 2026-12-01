@@ -5,9 +5,13 @@ For a map of the profile settings, network addresses, ports, and device paths, s
 For the integrated MeshCore USB, Meshtastic USB, and Android ADB configuration, see the
 [Raspberry Pi Configuration Guide](../../PI_CONFIGURATION.md).
 
+For the optional independent HAT sampler and Workbench sensor panel, see
+[Local HAT Sensors](hardware-sensors.md).
+
 This alpha runs the basestation/workbench UI, local directory, Meshtastic USB broker,
 standalone MeshCore USB gateway, and Android ADB USB link. It does NOT install the
-Pi-port/HAT MeshCore runtime or a Main Directory server. HAT telemetry is future work.
+Pi-port/HAT MeshCore runtime or a Main Directory server. The separate HAT sampler and
+telemetry options require additional operator setup.
 Keep the old SD card and Windows deployment intact.
 
 Reference target: Pi 4, 64-bit Debian/Raspberry Pi OS 13, Python 3.13, non-root service user.
@@ -78,10 +82,56 @@ The profile `var/pi/station.env` is mode 600, its directory mode 700. Local and 
 paths point to the SAME local directory DB; no separate authority database/member data is copied.
 No users are seeded. Create/verify local test users and endpoints in the workbench for acceptance.
 
+The Basestation tab shows gateway connection states and the running and boot states of
+known local systemd services. This service list is read-only and does not prove that a
+local service owns a particular gateway connection; gateways may be hosted elsewhere.
+The default installation runs Meshtastic inside the Basestation process.
+
+### Optional standalone Meshtastic gateway
+
+The installer above retains embedded Meshtastic by default. To run it independently, use
+the same profile and Python environment for both services and set
+`BASESTATION_MESHTASTIC_GATEWAY_URL=http://127.0.0.1:18097` in the Basestation profile.
+The gateway API is loopback-only; it is not an authenticated LAN API. The standalone
+gateway, not the Basestation, owns the serial port.
+
+An example user unit, with paths adjusted for the installation:
+
+```ini
+[Unit]
+Description=EHN Meshtastic gateway
+
+[Service]
+Type=simple
+WorkingDirectory=/home/USER/ehn-basestation
+Environment=PYTHONPATH=/home/USER/ehn-basestation/src
+ExecStart=/home/USER/ehn-basestation/.venv/bin/python -m ehn_basestation.gateways.meshtastic.standalone --env-file /home/USER/ehn-basestation/var/pi/station.env --inbox /home/USER/ehn-basestation/var/pi/meshtastic-inbox.sqlite3 --port 18097
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target
+```
+
+Stop the embedded Basestation before starting the standalone gateway; never start two
+serial owners. Enable the gateway user unit and start the Basestation with the URL set.
+To roll back, stop the gateway before removing the URL and restarting the Basestation.
+Keep the inbox and profile when changing releases. User-service boot startup requires
+lingering as described above.
+
+Received direct and group messages are retained in the gateway inbox until the Basestation
+processes them. If forwarding is interrupted or its result is uncertain, it is retried and
+recipients may see duplicates. A message accepted by a local gateway is not proof of RF
+delivery. Inbox storage is not unlimited: low disk space and persistence errors appear in
+gateway status; once storage is exhausted, new radio messages cannot be saved reliably.
+Telemetry sends are not automatically retried after an uncertain result.
+
 ## Phone Configuration
 
-Install EHN Relay Link on the Android phone before configuring its connection. Build the APK
-from this repository and sideload it by following the
+Install EHN Relay Link on the Android phone before configuring its connection. Use the existing
+Alpha 2 Android ZIP linked from the [main README](../../README.md#download-the-android-app),
+or build the APK from this repository and sideload it by following the
 [Android build and installation guide](../windows/android-relay-installation.md). The source build can run
 on a separate computer; the phone need not be connected to the Pi during the build. If using
 ADB to install, connect the phone to the host running the `adb install` command and authorize
@@ -99,6 +149,9 @@ sed -n 's/^BASESTATION_SMS_ANDROID_AUTH_TOKEN=//p' var/pi/station.env
 Copy only the value into the phone, save, Test Link, then Start. Network URLs remain preserved
 on the phone but are not used in USB mode. The host link does not require Wi-Fi. Carrier SMS
 still needs cellular service, and RCS has its own network requirements.
+
+After a Pi restart, start or restart the Relay Link app and confirm its link. The ADB tunnel
+service starting by itself does not establish that the app is running.
 
 In the app's **Gateway auth token** field, enter the exact value from the Pi profile. The
 basestation sends it as a Bearer token and rejects requests with a different value. The Pi

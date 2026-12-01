@@ -6,7 +6,7 @@ from contextlib import closing
 import sqlite3
 import unittest
 
-from ehn_basestation.directory.directory_store import DirectoryStore
+from ehn_basestation.directory.directory_store import DirectoryStore, DirectoryVerificationError
 
 
 class DirectoryStoreTests(unittest.TestCase):
@@ -169,6 +169,50 @@ class DirectoryStoreTests(unittest.TestCase):
             self.assertTrue(entry.endpoints[0].verified)
             self.assertTrue(entry.endpoints[0].enabled)
             self.assertEqual(entry.user.promotion_status, "LOCAL_ONLY")
+
+    def test_verification_requires_assigned_identity_and_leaves_existing_record_unchanged(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            store = DirectoryStore(Path(temp_dir) / "directory.db", origin_station_id="field")
+            store.initialize()
+            entry = store.create_provisional_sender(
+                display_name="Test Sender", network="APRS", native_address="W1ABC-3",
+                actor_class="person", messaging_mode="BOTH",
+            )
+            payload = entry.as_dict()
+            payload["endpoints"][0]["verified"] = True
+            with self.assertRaisesRegex(DirectoryVerificationError, "Assign an EHN Identity"):
+                store.save_directory_user(payload)
+            self.assertFalse(store.get_user_by_id(entry.user.user_id).endpoints[0].verified)
+
+            payload["user"]["retention_class"] = "TRUSTED_STATION"
+            with self.assertRaises(DirectoryVerificationError):
+                store.save_directory_user(payload)
+            payload["identity"]["display_name"] = "test-sender"
+            verified = store.save_directory_user(payload)
+            self.assertTrue(verified.endpoints[0].verified)
+            self.assertTrue(verified.endpoints[0].enabled)
+
+            payload["identity"]["display_name"] = ""
+            with self.assertRaises(DirectoryVerificationError):
+                store.save_directory_user(payload)
+            self.assertEqual(store.get_user_by_id(entry.user.user_id).identity.display_name, "test-sender")
+
+    def test_unverified_endpoint_does_not_require_assigned_identity(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            store = DirectoryStore(Path(temp_dir) / "directory.db", origin_station_id="field")
+            store.initialize()
+            entry = store.create_provisional_sender(
+                display_name="Test Sender", network="APRS", native_address="W1ABC-3",
+                actor_class="person", messaging_mode="BOTH",
+            )
+            payload = entry.as_dict()
+            payload["endpoints"][0]["enabled"] = True
+            self.assertTrue(store.save_directory_user(payload).endpoints[0].enabled)
+            with self.assertRaises(DirectoryVerificationError):
+                store.create_local_user(
+                    display_name="Test Sender", endpoint_network="APRS",
+                    endpoint_address="W1ABC-4", endpoint_verified=True,
+                )
 
     def test_save_directory_user_persists_preferred_language(self) -> None:
         with TemporaryDirectory() as temp_dir:

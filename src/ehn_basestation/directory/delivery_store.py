@@ -7,6 +7,10 @@ from pathlib import Path
 import json
 import sqlite3
 import uuid
+import hashlib
+import re
+
+from ehn_aprs_gateway.protocol import normalize_aprs_address, validate_aprs_message_text
 
 
 def _utc_now() -> datetime:
@@ -365,7 +369,471 @@ class DeliveryStore:
                 """
             )
             self._ensure_schema_columns(connection)
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS aprs_inbound_messages (
+                    inbound_id TEXT PRIMARY KEY,
+                    gateway_id TEXT NOT NULL,
+                    sender_endpoint TEXT NOT NULL,
+                    addressee TEXT NOT NULL,
+                    aprs_message_id TEXT,
+                    message_text TEXT NOT NULL,
+                    first_received_at TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL,
+                    dedup_until TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_aprs_inbound_key
+                ON aprs_inbound_messages(gateway_id, sender_endpoint, addressee, aprs_message_id);
+                CREATE TABLE IF NOT EXISTS aprs_inbound_observations (
+                    observation_key TEXT PRIMARY KEY,
+                    inbound_id TEXT NOT NULL,
+                    acceptance_status TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_aprs_observation_inbound
+                ON aprs_inbound_observations(inbound_id, acceptance_status);
+                CREATE TABLE IF NOT EXISTS aprs_outbound_deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    source_event_id TEXT NOT NULL,
+                    sender_user_id TEXT NOT NULL,
+                    target_user_id TEXT NOT NULL,
+                    addressee TEXT NOT NULL,
+                    message_text TEXT NOT NULL,
+                    conversation_scope TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    gateway_message_id TEXT,
+                    detail TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source_event_id, target_user_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_aprs_outbound_state
+                ON aprs_outbound_deliveries(state, created_at);
+                CREATE INDEX IF NOT EXISTS idx_aprs_outbound_created
+                ON aprs_outbound_deliveries(created_at, delivery_id);
+                CREATE TABLE IF NOT EXISTS aprs_routing_setting (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    enabled INTEGER NOT NULL CHECK(enabled IN (0, 1))
+                );
+                CREATE TABLE IF NOT EXISTS aprs_routing_windows (
+                    started_at TEXT PRIMARY KEY,
+                    ended_at TEXT
+                );
+                """
+            )
+            inbound_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(aprs_inbound_messages)")}
+            for name in ("response_state", "response_user_id", "response_detail"):
+                if name not in inbound_columns:
+                    connection.execute(f"ALTER TABLE aprs_inbound_messages ADD COLUMN {name} TEXT")
+            for name, column_type in (
+                ("registration_state", "TEXT"), ("registration_received_at", "TEXT"),
+                ("registration_new_message", "INTEGER"), ("registration_detail", "TEXT"),
+                ("routing_state", "TEXT"), ("routing_detail", "TEXT"),
+            ):
+                if name not in inbound_columns:
+                    connection.execute(f"ALTER TABLE aprs_inbound_messages ADD COLUMN {name} {column_type}")
             connection.commit()
+
+    def get_aprs_routing_enabled(self) -> bool | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT enabled FROM aprs_routing_setting WHERE singleton = 1"
+            ).fetchone()
+        return bool(row[0]) if row is not None else None
+
+    def set_aprs_routing_enabled(self, enabled: bool) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = _utc_now_iso()
+            active = connection.execute(
+                "SELECT started_at FROM aprs_routing_windows WHERE ended_at IS NULL"
+            ).fetchone()
+            if enabled and active is None:
+                connection.execute("INSERT INTO aprs_routing_windows (started_at) VALUES (?)", (now,))
+            elif not enabled and active is not None:
+                connection.execute(
+                    "UPDATE aprs_routing_windows SET ended_at = ? WHERE ended_at IS NULL", (now,),
+                )
+            connection.execute(
+                "INSERT INTO aprs_routing_setting (singleton, enabled) VALUES (1, ?) "
+                "ON CONFLICT(singleton) DO UPDATE SET enabled = excluded.enabled",
+                (int(enabled),),
+            )
+
+    def ensure_aprs_routing_window(self, enabled: bool) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            active = connection.execute(
+                "SELECT started_at FROM aprs_routing_windows WHERE ended_at IS NULL"
+            ).fetchone()
+            if enabled and active is None:
+                connection.execute("INSERT INTO aprs_routing_windows (started_at) VALUES (?)", (_utc_now_iso(),))
+            elif not enabled and active is not None:
+                connection.execute(
+                    "UPDATE aprs_routing_windows SET ended_at = ? WHERE ended_at IS NULL", (_utc_now_iso(),),
+                )
+
+    def enqueue_aprs_delivery(
+        self, *, source_event_id: str, sender_user_id: str, target_user_id: str,
+        addressee: str, message_text: str, conversation_scope: str,
+    ) -> dict[str, object]:
+        event_id = str(source_event_id).strip()
+        sender = str(sender_user_id).strip()
+        target = str(target_user_id).strip()
+        address = normalize_aprs_address(addressee)
+        if not isinstance(message_text, str):
+            raise ValueError("APRS delivery text must be a string.")
+        text = message_text.strip()
+        validate_aprs_message_text(text)
+        scope = str(conversation_scope).strip()
+        if not event_id or not sender or not target or scope not in {"single", "group"}:
+            raise ValueError("APRS delivery requires an event, sender, recipient and valid scope.")
+        timestamp = _utc_now_iso()
+        with closing(self._connect()) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """INSERT INTO aprs_outbound_deliveries
+                   (delivery_id, source_event_id, sender_user_id, target_user_id, addressee,
+                    message_text, conversation_scope, state, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                   ON CONFLICT(source_event_id, target_user_id) DO NOTHING""",
+                (_new_record_id("aprs-delivery"), event_id, sender, target, address, text, scope, timestamp, timestamp),
+            )
+            row = connection.execute(
+                "SELECT * FROM aprs_outbound_deliveries WHERE source_event_id = ? AND target_user_id = ?",
+                (event_id, target),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("APRS delivery could not be stored.")
+            if (row["sender_user_id"], row["addressee"], row["message_text"], row["conversation_scope"]) != (
+                sender, address, text, scope,
+            ):
+                raise ValueError("APRS delivery event and recipient already have different content.")
+            connection.commit()
+            return dict(row)
+
+    def list_aprs_outbound_deliveries(
+        self, *, include_content: bool = False, limit: int | None = None,
+    ) -> list[dict[str, object]]:
+        if limit is not None and limit < 1:
+            raise ValueError("APRS delivery limit must be positive.")
+        with closing(self._connect()) as connection:
+            connection.row_factory = sqlite3.Row
+            if limit is None:
+                rows = connection.execute(
+                    "SELECT * FROM aprs_outbound_deliveries ORDER BY created_at, delivery_id"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM aprs_outbound_deliveries ORDER BY created_at DESC, delivery_id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        records = [dict(row) for row in rows]
+        if not include_content:
+            for record in records:
+                record.pop("message_text")
+        return records
+
+    def claim_aprs_outbound_delivery(self) -> dict[str, object] | None:
+        with closing(self._connect()) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM aprs_outbound_deliveries WHERE state = 'queued' "
+                "ORDER BY created_at, delivery_id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return None
+            connection.execute(
+                "UPDATE aprs_outbound_deliveries SET state = 'submitting', updated_at = ? WHERE delivery_id = ?",
+                (_utc_now_iso(), row["delivery_id"]),
+            )
+            updated = connection.execute(
+                "SELECT * FROM aprs_outbound_deliveries WHERE delivery_id = ?", (row["delivery_id"],),
+            ).fetchone()
+            connection.commit()
+            if updated is None:
+                raise RuntimeError("Claimed APRS delivery disappeared.")
+            return dict(updated)
+
+    def update_aprs_outbound_delivery(
+        self, delivery_id: str, *, expected_state: str, state: str,
+        gateway_message_id: str | None = None, detail: str | None = None,
+    ) -> None:
+        transitions = {
+            "submitting": {"submitted", "queued", "failed", "uncertain"},
+            "submitted": {"queued", "acked", "rejected", "no_ack", "failed", "cancelled"},
+        }
+        if state not in transitions.get(expected_state, set()):
+            raise ValueError("Invalid APRS delivery state transition.")
+        if state == "submitted" and not gateway_message_id:
+            raise ValueError("Submitted APRS delivery requires a gateway message ID.")
+        with closing(self._connect()) as connection, connection:
+            result = connection.execute(
+                """UPDATE aprs_outbound_deliveries
+                   SET state = ?, gateway_message_id = CASE WHEN ? = 'queued' THEN NULL
+                       ELSE COALESCE(?, gateway_message_id) END,
+                       detail = ?, updated_at = ?
+                   WHERE delivery_id = ? AND state = ?""",
+                (state, state, gateway_message_id, detail, _utc_now_iso(), delivery_id, expected_state),
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("APRS delivery is no longer in the expected state.")
+
+    def recover_aprs_outbound_submissions(self) -> int:
+        with closing(self._connect()) as connection, connection:
+            result = connection.execute(
+                """UPDATE aprs_outbound_deliveries SET state = 'queued', gateway_message_id = NULL,
+                   detail = 'Submission interrupted; a resend may duplicate delivery.', updated_at = ?
+                   WHERE state IN ('submitting', 'uncertain')""",
+                (_utc_now_iso(),),
+            )
+            return result.rowcount
+
+    def accept_aprs_message(
+        self, message: dict[str, object], *, stream_id: str, now: str | None = None,
+        registration_candidate: bool = False, routing_candidate: bool = False,
+    ) -> dict[str, object]:
+        if message.get("disposition") != "ehn_directed":
+            raise ValueError("Only gateway-directed messages can be durably accepted.")
+        gateway_id = str(message.get("gateway_id") or "").strip()
+        event_id = str(message.get("event_id") or "").strip()
+        if not gateway_id or not stream_id or not event_id:
+            raise ValueError("APRS acceptance requires gateway, stream, and event identifiers.")
+        sender = normalize_aprs_address(str(message.get("sender_endpoint") or ""))
+        addressee = normalize_aprs_address(str(message.get("addressee") or ""))
+        text = message.get("message_text")
+        message_id = message.get("message_id")
+        if not isinstance(text, str) or (message_id is not None and not isinstance(message_id, str)):
+            raise ValueError("APRS acceptance requires valid text and optional message ID.")
+        if (
+            not 1 <= len(text) <= 67
+            or any(not 32 <= ord(character) <= 126 or character in "{|~" for character in text)
+            or (message_id is not None and not re.fullmatch(r"[A-Za-z0-9]{1,5}", message_id))
+        ):
+            raise ValueError("APRS acceptance received an invalid text message.")
+        received_at = _parse_iso(str(message.get("received_at_utc") or ""))
+        accepted_at = _parse_iso(now) if now is not None else _utc_now()
+        if received_at is None or received_at.tzinfo is None or accepted_at is None or accepted_at.tzinfo is None:
+            raise ValueError("APRS acceptance requires timezone-aware timestamps.")
+        accepted_at = accepted_at.astimezone(timezone.utc)
+        timestamp = accepted_at.isoformat()
+        observation_key = hashlib.sha256(
+            json.dumps([gateway_id, stream_id, event_id], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM aprs_inbound_observations WHERE expires_at <= ?", (timestamp,))
+            connection.execute(
+                "DELETE FROM aprs_inbound_messages WHERE expires_at <= ? "
+                "AND COALESCE(registration_state, '') != 'queued' "
+                "AND COALESCE(routing_state, '') NOT IN ('queued', 'processing')", (timestamp,),
+            )
+            previous = connection.execute(
+                "SELECT inbound_id, acceptance_status FROM aprs_inbound_observations WHERE observation_key = ?",
+                (observation_key,),
+            ).fetchone()
+            if previous is not None:
+                connection.commit()
+                return {
+                    "inbound_id": previous[0], "acceptance_status": previous[1],
+                    "durably_accepted": previous[1] != "conflict", "ack_status": "not_sent",
+                }
+            existing = connection.execute(
+                """
+                SELECT inbound_id, message_text, expires_at FROM aprs_inbound_messages
+                WHERE gateway_id = ? AND sender_endpoint = ? AND addressee = ?
+                  AND aprs_message_id IS ? AND dedup_until > ?
+                  AND (? IS NOT NULL OR message_text = ?)
+                ORDER BY accepted_at DESC LIMIT 1
+                """,
+                (gateway_id, sender, addressee, message_id, timestamp, message_id, text),
+            ).fetchone()
+            if existing is not None:
+                inbound_id, original_text, expires_at = existing
+                status = "duplicate" if original_text == text else "conflict"
+            else:
+                inbound_id = _new_record_id("aprs-inbound")
+                expires_at = (accepted_at + timedelta(days=7)).isoformat()
+                dedup_until = (accepted_at + (
+                    timedelta(hours=24) if message_id is not None else timedelta(minutes=5)
+                )).isoformat()
+                connection.execute(
+                    """INSERT INTO aprs_inbound_messages (
+                        inbound_id, gateway_id, sender_endpoint, addressee, aprs_message_id, message_text,
+                        first_received_at, accepted_at, dedup_until, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        inbound_id, gateway_id, sender, addressee, message_id, text,
+                        received_at.astimezone(timezone.utc).isoformat(), timestamp, dedup_until, expires_at,
+                    ),
+                )
+                status = "accepted"
+            connection.execute(
+                "INSERT INTO aprs_inbound_observations VALUES (?, ?, ?, ?)",
+                (observation_key, inbound_id, status, expires_at),
+            )
+            if registration_candidate and status != "conflict":
+                connection.execute(
+                    "UPDATE aprs_inbound_messages SET registration_state = 'queued', "
+                    "registration_received_at = ?, registration_new_message = ? "
+                    "WHERE inbound_id = ? AND registration_state IS NULL",
+                    (received_at.astimezone(timezone.utc).isoformat(), int(status == "accepted"), inbound_id),
+                )
+            if routing_candidate and status == "accepted":
+                received_timestamp = received_at.astimezone(timezone.utc).isoformat()
+                enabled_at_receipt = connection.execute(
+                    "SELECT 1 FROM aprs_routing_windows WHERE started_at <= ? "
+                    "AND (ended_at IS NULL OR ended_at > ?) LIMIT 1",
+                    (received_timestamp, received_timestamp),
+                ).fetchone()
+                if enabled_at_receipt is not None:
+                    connection.execute(
+                        "UPDATE aprs_inbound_messages SET routing_state = 'queued' WHERE inbound_id = ?",
+                        (inbound_id,),
+                    )
+            connection.commit()
+        return {
+            "inbound_id": inbound_id, "acceptance_status": status,
+            "durably_accepted": status != "conflict", "ack_status": "not_sent",
+        }
+
+    def recover_aprs_inbound_routing(self) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE aprs_inbound_messages SET routing_state = 'uncertain', "
+                "routing_detail = 'Forwarding was interrupted; it will not be repeated automatically.' "
+                "WHERE routing_state = 'processing'"
+            )
+
+    def claim_aprs_inbound_routing(self) -> dict[str, object] | None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                "SELECT inbound_id, gateway_id, sender_endpoint, message_text "
+                "FROM aprs_inbound_messages WHERE routing_state = 'queued' ORDER BY accepted_at, inbound_id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "UPDATE aprs_inbound_messages SET routing_state = 'processing' WHERE inbound_id = ?",
+                (row["inbound_id"],),
+            )
+            return dict(row)
+
+    def finish_aprs_inbound_routing(self, inbound_id: str, *, state: str, detail: str) -> None:
+        if state not in {"submitted", "partial", "blocked", "failed", "uncertain"}:
+            raise ValueError("Invalid APRS inbound routing state.")
+        with closing(self._connect()) as connection, connection:
+            result = connection.execute(
+                "UPDATE aprs_inbound_messages SET routing_state = ?, routing_detail = ? "
+                "WHERE inbound_id = ? AND routing_state = 'processing'",
+                (state, detail, inbound_id),
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("APRS inbound routing work is no longer processing.")
+
+    def pending_aprs_registration_work(self) -> list[dict[str, object]]:
+        with closing(self._connect()) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                "SELECT inbound_id, gateway_id, sender_endpoint, message_text, "
+                "registration_received_at, registration_new_message "
+                "FROM aprs_inbound_messages WHERE registration_state = 'queued' ORDER BY accepted_at, inbound_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def finish_aprs_registration_work(self, inbound_id: str, *, error: str | None = None) -> None:
+        with closing(self._connect()) as connection, connection:
+            result = connection.execute(
+                "UPDATE aprs_inbound_messages SET registration_state = ?, registration_detail = ? "
+                "WHERE inbound_id = ? AND registration_state = 'queued'",
+                ("failed" if error is not None else "done", error, inbound_id),
+            )
+            if result.rowcount != 1:
+                raise RuntimeError("Registration work is no longer queued.")
+
+    def queue_aprs_observed_reply(self, inbound_id: str, user_id: str) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
+                UPDATE aprs_inbound_messages SET response_user_id = ?, response_state =
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM aprs_inbound_messages other
+                        WHERE other.sender_endpoint = aprs_inbound_messages.sender_endpoint
+                          AND other.response_state IN ('queued', 'sending')
+                    ) THEN 'coalesced' ELSE 'queued' END
+                WHERE inbound_id = ? AND response_state IS NULL
+                """, (user_id, inbound_id),
+            )
+
+    def claim_aprs_observed_reply(self) -> tuple[str, str, str] | None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE aprs_inbound_messages SET response_state = 'expired' "
+                "WHERE response_state = 'queued' AND accepted_at <= ?", (cutoff,),
+            )
+            row = connection.execute(
+                "SELECT inbound_id, sender_endpoint, response_user_id FROM aprs_inbound_messages "
+                "WHERE response_state = 'queued' ORDER BY accepted_at LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "UPDATE aprs_inbound_messages SET response_state = 'sending' WHERE inbound_id = ?", (row[0],),
+            )
+            return row[0], row[1], row[2]
+
+    def finish_aprs_observed_reply(self, inbound_id: str, state: str, detail: str = "") -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE aprs_inbound_messages SET response_state = ?, response_detail = ? "
+                "WHERE inbound_id = ? AND response_state = 'sending'", (state, detail, inbound_id),
+            )
+
+    def recover_aprs_observed_replies(self) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE aprs_inbound_messages SET response_state = 'uncertain', "
+                "response_detail = 'Reply was interrupted; it will not be sent again automatically.' "
+                "WHERE response_state = 'sending'"
+            )
+
+    def list_aprs_inbound_messages(self, *, now: str | None = None) -> list[dict[str, object]]:
+        timestamp = now or _utc_now_iso()
+        with closing(self._connect()) as connection:
+            connection.execute("DELETE FROM aprs_inbound_observations WHERE expires_at <= ?", (timestamp,))
+            connection.execute(
+                "DELETE FROM aprs_inbound_messages WHERE expires_at <= ? "
+                "AND COALESCE(registration_state, '') != 'queued' "
+                "AND COALESCE(routing_state, '') NOT IN ('queued', 'processing')", (timestamp,),
+            )
+            rows = connection.execute(
+                """
+                SELECT inbound_id, gateway_id, sender_endpoint, addressee, aprs_message_id,
+                       message_text, first_received_at, accepted_at, routing_state, routing_detail,
+                       (SELECT COUNT(*) FROM aprs_inbound_observations o
+                        WHERE o.inbound_id = m.inbound_id AND o.acceptance_status = 'duplicate'),
+                       (SELECT COUNT(*) FROM aprs_inbound_observations o
+                        WHERE o.inbound_id = m.inbound_id AND o.acceptance_status = 'conflict')
+                FROM aprs_inbound_messages m ORDER BY accepted_at DESC LIMIT 100
+                """
+            ).fetchall()
+            connection.commit()
+        return [
+            dict(zip(
+                ("inbound_id", "gateway_id", "sender_endpoint", "addressee", "message_id",
+                 "message_text", "received_at_utc", "accepted_at", "routing_state", "routing_detail",
+                 "duplicate_count", "conflict_count"), row,
+            ), disposition="ehn_directed", acceptance_status="accepted", durably_accepted=True, ack_status="not_sent")
+            for row in rows
+        ]
 
     def _ensure_schema_columns(self, connection: sqlite3.Connection) -> None:
         columns = {

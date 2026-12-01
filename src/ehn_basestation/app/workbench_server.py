@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -25,12 +26,19 @@ from ehn_basestation.core.contracts import DeliveryResult, DirectedPrivateDelive
 from ehn_basestation.core.events import MessageEvent, utc_now_iso
 from ehn_basestation.core.maintenance import MaintenanceScheduler
 from ehn_basestation.core.message_policy import InboundTextMessage, prepare_ham_plaintext
+from ehn_basestation.directory.aprs_settings import APRSSettingsConflictError
 from ehn_basestation.core.router import allows_messaging_mode
 from ehn_basestation.directory.delivery_store import DeliveryStore
-from ehn_basestation.directory.directory_store import DirectoryStore, LocalUserEntry
+from ehn_basestation.directory.directory_store import (
+    AmbiguousEndpointError, DirectoryStore, DirectoryVerificationError, LocalUserEntry, RegistrationConflictError,
+)
+from ehn_basestation.gateways.aprs.api_client import APRSGatewayAPIError
 from ehn_basestation.gateways.meshcore import MeshCoreGatewayAdapter, MeshCoreRuntimeClient
 from ehn_basestation.gateways.meshtastic import MeshtasticGatewayAdapter
+from ehn_basestation.gateways.meshtastic.api_client import RemoteMeshtasticBroker
 from ehn_basestation.gateways.sms import AndroidSmsGatewayAdapter
+from ehn_basestation.hardware.snapshot import read_hardware_snapshot
+from ehn_basestation.hardware.telemetry import encode_meshtastic_telemetry, project_meshtastic_telemetry
 
 
 STATIC_DIR = resolve_project_root() / "ui" / "static"
@@ -54,6 +62,10 @@ def path_metadata(path: str) -> dict[str, Any]:
 
 def _runtime_status(snapshot: dict[str, Any]) -> dict[str, Any]:
     return dict(snapshot.get("runtime_status") if isinstance(snapshot.get("runtime_status"), dict) else {})
+
+
+def build_hardware_payload(settings: BasestationSettings) -> dict[str, Any]:
+    return read_hardware_snapshot(settings.instance_root / 'hardware' / 'sensors.json')
 
 
 def build_runtime_payload(settings: BasestationSettings, client: MeshCoreRuntimeClient) -> dict[str, Any]:
@@ -812,6 +824,93 @@ def _queue_group_sms(app: BasestationApp, *, body: str, event_key: str, exclude_
     return queued_count
 
 
+def _aprs_routing_enabled(app: BasestationApp) -> bool:
+    control = getattr(app, "aprs_routing_control", None)
+    return control is not None and control.enabled
+
+
+def _send_routed_private(
+    app: BasestationApp, *, network: str, request: DirectedPrivateDeliveryRequest,
+) -> DeliveryResult:
+    if network != "aprs":
+        return app.delivery_orchestrator.send_directed_private(network=network, request=request)
+    control = app.aprs_routing_control
+    if control is not None:
+        with control.lock:
+            if control.enabled:
+                return app.delivery_orchestrator.send_directed_private(network=network, request=request)
+    detail = "APRS forwarding is not enabled."
+    _record_delivery_event(
+        app, gateway_id="aprs-rf-gateway", delivery_id=request.delivery_id,
+        status="blocked_aprs_routing_disabled", network="aprs", summary=detail,
+    )
+    return DeliveryResult(
+        delivery_id=request.delivery_id, gateway_id="aprs-rf-gateway", network="aprs",
+        accepted=False, status="blocked_aprs_routing_disabled", detail=detail,
+    )
+
+
+def _queue_group_aprs(
+    app: BasestationApp, *, body: str, event_key: str, source_network: str,
+    source_gateway_id: str, exclude_user_id: str | None = None,
+) -> dict[str, Any]:
+    if not _aprs_routing_enabled(app):
+        return {"network": "aprs", "accepted": False, "status": "disabled", "queued_count": 0}
+    recipients = {entry.user.user_id: entry for entry in app.authority_directory_store.list_users()}
+    recipients.update({entry.user.user_id: entry for entry in app.directory_store.list_users()})
+    candidates: list[LocalUserEntry] = []
+    for entry in recipients.values():
+        if (
+            entry.user.user_id == exclude_user_id
+            or str(entry.user.status).strip().lower() not in {"active", "observed"}
+            or str(entry.identity.status).strip().lower() not in {"active", "observed"}
+            or not allows_messaging_mode(entry, "group")
+            or not any(
+                str(endpoint.network).strip().lower() == "aprs"
+                and _bool_from_value(endpoint.enabled) and str(endpoint.native_address or "").strip()
+                for endpoint in entry.endpoints
+            )
+        ):
+            continue
+        local = _ensure_local_target_entry(app, target_id=entry.user.user_id, target_entry=entry)
+        if local is not None:
+            candidates.append(local)
+    queued = 0
+    rejected = 0
+    for entry in candidates:
+        endpoints = sorted(
+            (endpoint for endpoint in entry.endpoints
+             if str(endpoint.network).strip().lower() == "aprs"
+             and _bool_from_value(endpoint.enabled) and str(endpoint.native_address or "").strip()),
+            key=lambda endpoint: int(endpoint.priority), reverse=True,
+        )
+        if not endpoints:
+            continue
+        result = _send_routed_private(
+            app,
+            network="aprs",
+            request=DirectedPrivateDeliveryRequest(
+                delivery_id=f"aprs-group-{uuid.uuid4().hex}",
+                destination={"native_address": endpoints[0].native_address},
+                payload={"text": body, "content_class": "message", "ham_plaintext": body},
+                metadata={
+                    "source_network": source_network, "source_gateway_id": source_gateway_id,
+                    "source_event_id": event_key, "source_user_id": exclude_user_id or "system",
+                    "target_user_id": entry.user.user_id, "conversation_scope": "group",
+                },
+            ),
+        )
+        if result.accepted:
+            queued += 1
+        else:
+            rejected += 1
+    return {
+        "network": "aprs", "accepted": queued > 0,
+        "status": "partial" if queued and rejected else "queued" if queued else "rejected" if rejected else "no_recipients",
+        "queued_count": queued, "rejected_count": rejected,
+    }
+
+
 def _unknown_target_payload(app: BasestationApp, *, target_id: str, content_class: str) -> dict[str, Any]:
     _record_delivery_event(
         app,
@@ -830,6 +929,30 @@ def _unknown_target_payload(app: BasestationApp, *, target_id: str, content_clas
         "status": "unknown_target",
         "detail": f"User {target_id} is not known to this station or the authority directory.",
         "target_id": target_id,
+    }
+
+
+def _missing_aprs_source_event_payload(app: BasestationApp, *, content_class: str) -> dict[str, Any]:
+    detail = "APRS forwarding requires a stable source event ID."
+    _record_delivery_event(
+        app, gateway_id="aprs-rf-gateway", delivery_id=f"missing-aprs-event-{utc_now_iso()}",
+        status="blocked_invalid_aprs", network="aprs", summary=detail, content_class=content_class,
+    )
+    return {
+        "ok": False, "accepted": False, "mode": "direct", "network": "aprs",
+        "status": "blocked_invalid_aprs", "detail": detail,
+    }
+
+
+def _disabled_aprs_routing_payload(app: BasestationApp, *, content_class: str) -> dict[str, Any]:
+    detail = "APRS forwarding is not enabled."
+    _record_delivery_event(
+        app, gateway_id="aprs-rf-gateway", delivery_id=f"disabled-aprs-{utc_now_iso()}",
+        status="blocked_aprs_routing_disabled", network="aprs", summary=detail, content_class=content_class,
+    )
+    return {
+        "ok": False, "accepted": False, "mode": "direct", "network": "aprs",
+        "status": "blocked_aprs_routing_disabled", "detail": detail,
     }
 
 
@@ -864,6 +987,7 @@ def route_inbound_private_to_user_payload(
     meshcore_client: MeshCoreRuntimeClient | None = None,
     gateway_label: str = "MeshCore",
     default_network: str = "meshcore",
+    source_event_id: str | None = None,
 ) -> dict[str, Any] | None:
     classification = routing_result.classification
     if classification.action != "route" or not classification.is_valid_ehn:
@@ -893,6 +1017,8 @@ def route_inbound_private_to_user_payload(
         target_entry,
         meshcore_client=meshcore_client,
     )
+    if selected_network == "aprs" and not _aprs_routing_enabled(app):
+        return _disabled_aprs_routing_payload(app, content_class=classification.content_class)
     if endpoint is None:
         return _queue_known_target_delivery(
             app,
@@ -903,8 +1029,11 @@ def route_inbound_private_to_user_payload(
             content_class=classification.content_class,
             text=rendered_text,
         )
+    if selected_network == "aprs" and not source_event_id:
+        return _missing_aprs_source_event_payload(app, content_class=classification.content_class)
 
-    result = app.delivery_orchestrator.send_directed_private(
+    result = _send_routed_private(
+        app,
         network=selected_network or default_network,
         request=DirectedPrivateDeliveryRequest(
             delivery_id=delivery_id,
@@ -922,6 +1051,7 @@ def route_inbound_private_to_user_payload(
             metadata={
                 "source_network": classification.network,
                 "source_gateway_id": classification.gateway_id,
+                "source_event_id": source_event_id,
                 "source_sender_endpoint": classification.sender_endpoint,
                 "source_user_id": routing_result.sender_entry.user.user_id if routing_result.sender_entry is not None else None,
                 "source_display_name": routing_result.sender_entry.user.display_name if routing_result.sender_entry is not None else None,
@@ -943,6 +1073,7 @@ def route_inbound_meshcore_private_to_user_payload(
     client: MeshCoreRuntimeClient,
     *,
     routing_result: Any,
+    source_event_id: str | None = None,
 ) -> dict[str, Any] | None:
     del settings
     return route_inbound_private_to_user_payload(
@@ -951,6 +1082,7 @@ def route_inbound_meshcore_private_to_user_payload(
         meshcore_client=client,
         gateway_label="MeshCore",
         default_network="meshcore",
+        source_event_id=source_event_id,
     )
 
 
@@ -989,7 +1121,10 @@ def _process_meshcore_private_inbound_events_locked(
             continue
         if _meshcore_event_type(event) == "channel_message_rx":
             event_key = _meshcore_group_event_key(event)
-            if not event_key or event_key in processed_private_event_keys or _get_sms_gateway(app) is None:
+            if (
+                not event_key or event_key in processed_private_event_keys
+                or (_get_sms_gateway(app) is None and not _aprs_routing_enabled(app))
+            ):
                 continue
             since = state["group_ingest_since"]
             if since and str(event.get("event_ts_utc") or "") < since:
@@ -1003,6 +1138,15 @@ def _process_meshcore_private_inbound_events_locked(
             if not _is_group_forward_echo(
                 app, network="meshcore", channel_index=private_channel_index, text=_meshcore_event_text(event),
             ):
+                if _aprs_routing_enabled(app):
+                    sender = _find_directory_user_by_endpoint(
+                        app, network="meshcore", native_address=_meshcore_event_sender_public_key(event),
+                    )
+                    _queue_group_aprs(
+                        app, body=_meshcore_group_bridge_text(app, client, event), event_key=event_key,
+                        source_network="meshcore", source_gateway_id=settings.meshcore_gateway_id,
+                        exclude_user_id=sender.user.user_id if sender is not None else None,
+                    )
                 try:
                     _fanout_meshcore_group_to_sms(app, client, event, event_key=event_key)
                 except Exception as exc:
@@ -1036,6 +1180,7 @@ def _process_meshcore_private_inbound_events_locked(
             settings,
             client,
             routing_result=routing_result,
+            source_event_id=event_key,
         )
         processed_private_event_keys.add(event_key)
         updated = True
@@ -1086,6 +1231,7 @@ def _process_meshcore_private_inbound_event_for_display_locked(
         settings,
         MeshCoreRuntimeClient.from_settings(settings),
         routing_result=routing_result,
+        source_event_id=event_key,
     )
     processed_private_event_keys.add(event_key)
     ordered_keys = list(processed_private_event_keys)
@@ -1167,6 +1313,16 @@ def _dispatch_sms_group(
         sms_count = None
         sms_result = {"network": "sms", "accepted": False, "status": "failed", "detail": str(exc), "queued_count": None}
     results: dict[str, Any] = {"sms": sms_result}
+    if _aprs_routing_enabled(app):
+        try:
+            results["aprs"] = _queue_group_aprs(
+                app, body=text, event_key=event_key, source_network="sms",
+                source_gateway_id=routing_result.classification.gateway_id,
+                exclude_user_id=sender.user.user_id if sender is not None else None,
+            )
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).exception("Could not queue APRS group delivery: %s", exc)
+            results["aprs"] = {"network": "aprs", "accepted": False, "status": "failed", "detail": str(exc)}
     if settings.meshtastic_enabled:
         try:
             _, result = send_meshtastic_group_message_payload(app, {"text": text})
@@ -1217,6 +1373,7 @@ def route_inbound_sms_to_meshcore_payload(
     from_name: str | None,
     body: str,
     routing_result: Any,
+    source_event_id: str | None = None,
 ) -> dict[str, Any] | None:
     classification = routing_result.classification
     if classification.action != "route" or not classification.is_valid_ehn:
@@ -1246,6 +1403,8 @@ def route_inbound_sms_to_meshcore_payload(
             target_entry,
             meshcore_client=client,
         )
+        if selected_network == "aprs" and not _aprs_routing_enabled(app):
+            return _disabled_aprs_routing_payload(app, content_class=classification.content_class)
         if endpoint is None:
             return _queue_known_target_delivery(
                 app,
@@ -1256,8 +1415,11 @@ def route_inbound_sms_to_meshcore_payload(
                 content_class=classification.content_class,
                 text=rendered_text,
             )
+        if selected_network == "aprs" and not source_event_id:
+            return _missing_aprs_source_event_payload(app, content_class=classification.content_class)
 
-        result = app.delivery_orchestrator.send_directed_private(
+        result = _send_routed_private(
+            app,
             network=selected_network or "meshcore",
             request=DirectedPrivateDeliveryRequest(
                 delivery_id=delivery_id,
@@ -1275,6 +1437,7 @@ def route_inbound_sms_to_meshcore_payload(
                 metadata={
                     "source_network": classification.network,
                     "source_gateway_id": classification.gateway_id,
+                    "source_event_id": source_event_id,
                     "source_sender_endpoint": classification.sender_endpoint,
                     "source_user_id": routing_result.sender_entry.user.user_id if routing_result.sender_entry is not None else None,
                     "source_display_name": routing_result.sender_entry.user.display_name if routing_result.sender_entry is not None else None,
@@ -1975,13 +2138,50 @@ def build_meshtastic_gateway_payload(app: BasestationApp) -> dict[str, Any]:
             app.inbound_router.enrich_observed_sender_display_name(
                 network="meshtastic", endpoint=node_id, display_name=advertised_name,
             )
+    gateway_status = gateway.get_status()
+    hardware = build_hardware_payload(app.settings)
+    valid_measurements = [
+        str(measurement.get("id"))
+        for measurement in hardware.get("measurements", [])
+        if measurement.get("valid") is True
+    ]
     return {
         "ok": True,
         "available": True,
-        "gateway": gateway.get_status(),
+        "gateway": gateway_status,
         "details": details,
         "events": gateway.list_events(limit=50),
+        "telemetry": {
+            "enabled": bool(getattr(app.settings, "meshtastic_telemetry_enabled", False)),
+            "channel_index": getattr(app.settings, "meshtastic_telemetry_channel_index", None),
+            "last_result": gateway_status.get("last_telemetry_result"),
+            "snapshot_status": hardware.get("status"),
+            "snapshot_sampled_at": hardware.get("sampled_at"),
+            "snapshot_age_seconds": hardware.get("age_seconds"),
+            "valid_measurements": valid_measurements,
+        },
     }
+
+
+def publish_meshtastic_telemetry_payload(app: BasestationApp) -> tuple[HTTPStatus, dict[str, Any]]:
+    if not bool(getattr(app.settings, "meshtastic_telemetry_enabled", False)):
+        return HTTPStatus.FORBIDDEN, {"accepted": False, "status": "disabled", "detail": "Meshtastic telemetry publication is disabled."}
+    channel_index = getattr(app.settings, "meshtastic_telemetry_channel_index", None)
+    if not isinstance(channel_index, int) or isinstance(channel_index, bool) or not 0 <= channel_index <= 7:
+        return HTTPStatus.CONFLICT, {"accepted": False, "status": "not_configured", "detail": "Configure a Meshtastic telemetry channel index before publishing."}
+    broker = app.meshtastic_broker
+    if broker is None:
+        return HTTPStatus.SERVICE_UNAVAILABLE, {"accepted": False, "status": "unavailable", "detail": "Meshtastic gateway is not enabled."}
+    snapshot = read_hardware_snapshot(app.settings.instance_root / "hardware" / "sensors.json")
+    try:
+        projection = project_meshtastic_telemetry(snapshot)
+        packets = encode_meshtastic_telemetry(projection)
+    except (TypeError, ValueError) as exc:
+        return HTTPStatus.SERVICE_UNAVAILABLE, {"accepted": False, "status": "sensor_unavailable", "detail": str(exc)}
+    result = broker.send_telemetry(packets=packets, channel_index=channel_index)
+    if result.get("status") in {"accepted_by_local_gateway", "partial", "failed"}:
+        return HTTPStatus.OK, result
+    return HTTPStatus.SERVICE_UNAVAILABLE, result
 
 
 def _is_meshtastic_direct_candidate(entry: LocalUserEntry) -> bool:
@@ -2344,6 +2544,8 @@ def save_directory_user_payload(settings: BasestationSettings, request_payload: 
     store.initialize()
     try:
         saved = store.save_directory_user(request_payload)
+    except DirectoryVerificationError as error:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)}
     except sqlite3.IntegrityError as error:
         return HTTPStatus.CONFLICT, {
             "ok": False,
@@ -2354,6 +2556,28 @@ def save_directory_user_payload(settings: BasestationSettings, request_payload: 
         "message": "Directory user saved.",
         "entry": _entry_to_directory_user(saved),
     }
+
+
+def save_aprs_settings_payload(
+    settings: BasestationSettings, request_payload: dict[str, Any],
+) -> tuple[HTTPStatus, dict[str, Any]]:
+    store = DirectoryStore(settings.active_directory_db_path, origin_station_id=settings.station_name)
+    store.initialize()
+    user_id = request_payload.get("user_id")
+    if not isinstance(user_id, str) or not user_id.strip():
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "EHN user ID is required."}
+    try:
+        saved = store.save_aprs_settings(user_id, request_payload.get("settings"), audit_actor="workbench")
+    except APRSSettingsConflictError as error:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": str(error)}
+    except LookupError as error:
+        return HTTPStatus.NOT_FOUND, {"ok": False, "error": str(error)}
+    except ValueError as error:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)}
+    except sqlite3.Error as error:
+        return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": f"APRS settings could not be saved: {error}"}
+    return HTTPStatus.OK, {"ok": True, "message": "APRS settings saved. Rule execution remains disabled.",
+                          "entry": _entry_to_directory_user(saved)}
 
 
 def delete_directory_user_payload(settings: BasestationSettings, user_id: str) -> tuple[HTTPStatus, dict[str, Any]]:
@@ -2528,6 +2752,13 @@ def build_directory_payload(settings: BasestationSettings) -> dict[str, Any]:
     store.initialize()
     rows = [_entry_to_directory_user(entry) for entry in store.list_users()]
     is_preview = False
+    user_ids = {row["user"]["user_id"] for row in rows}
+    registration_requests = [
+        row for row in store.list_registration_requests(network="APRS") if row["status"] == "pending"
+    ] if settings.aprs_rf_registration_enabled else []
+    unresolved_aprs = [
+        row["address"] for row in registration_requests if row["user_id"] not in user_ids
+    ]
 
     promotion_counts: dict[str, int] = {}
     for row in rows:
@@ -2543,6 +2774,8 @@ def build_directory_payload(settings: BasestationSettings) -> dict[str, Any]:
         "station_role": settings.station_role,
         "user_count": len(rows),
         "promotion_counts": promotion_counts,
+        "unresolved_aprs_requests": unresolved_aprs,
+        "registration_requests": registration_requests,
         "users": rows,
     }
 
@@ -2585,6 +2818,8 @@ class LocalProcessRegistry:
             "host_scope": "local",
             "observed_at_utc": iso_utc(),
             "processes": processes,
+            "services": _local_station_services(),
+            "meshtastic_mode": "standalone" if self._settings.meshtastic_gateway_url else "embedded",
         }
 
     def control(self, *, process_id: str, action: str) -> tuple[HTTPStatus, dict[str, Any]]:
@@ -2809,6 +3044,48 @@ class LocalProcessRegistry:
         self._managed_processes.pop(spec.process_id, None)
 
 
+def _local_station_services() -> dict[str, Any]:
+    if sys.platform != "linux":
+        return {"available": False, "reason": "Local systemd service status is available on Linux only.", "items": []}
+    scopes = {
+        "user": (
+            "ehn-basestation.service", "ehn-aprs-gateway.service",
+            "ehn-meshtastic-gateway.service",
+            "ehn-android-usb.service", "ehn-meshcore-usb.service",
+            "ehn-hardware-sensors.service",
+        ),
+        "system": ("meshcore-pi-live-runtime.service", "meshcore-pi-browser-ui.service"),
+    }
+    items: list[dict[str, str]] = []
+    errors: list[str] = []
+    for scope, names in scopes.items():
+        command = ["systemctl"]
+        if scope == "user":
+            command.append("--user")
+        command.extend(["show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,UnitFileState", *names])
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logging.getLogger(__name__).warning("Cannot read %s systemd services: %s", scope, exc)
+            errors.append(f"{scope} service status unavailable: {exc}")
+            continue
+        if result.returncode != 0:
+            logging.getLogger(__name__).warning("Cannot read %s systemd services: %s", scope, result.stderr.strip())
+            errors.append(f"{scope} service status unavailable: {result.stderr.strip() or 'systemctl failed'}")
+            continue
+        for block in result.stdout.strip().split("\n\n"):
+            fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            if fields.get("Id") not in names:
+                continue
+            items.append({
+                "unit": fields["Id"], "scope": scope, "load_state": fields.get("LoadState", "unknown"),
+                "active_state": fields.get("ActiveState", "unknown"),
+                "sub_state": fields.get("SubState", "unknown"),
+                "boot_state": fields.get("UnitFileState") or "unknown",
+            })
+    return {"available": bool(items), "reason": "; ".join(errors) or None, "items": items}
+
+
 def _is_local_port_open(host: str, port: int) -> bool:
     try:
         with socket.create_connection((host, int(port)), timeout=0.5):
@@ -2998,6 +3275,7 @@ def receive_android_sms_inbound_payload(
             meshcore_delivery = route_inbound_sms_to_meshcore_payload(
                 app, settings, meshcore_client, from_number=from_number,
                 from_name=from_name, body=classification.body, routing_result=result,
+                source_event_id=str(inbound_event["event_id"]),
             )
         inbound_event["group_delivery"] = group_delivery
         if from_number and isinstance(meshcore_delivery, dict) and meshcore_delivery.get("status") == "accepted_but_queued":
@@ -3089,6 +3367,21 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         self._log_http_access("GET", parsed.path)
+        if parsed.path == "/api/hardware":
+            self.respond_json(build_hardware_payload(self.config.settings))
+            return
+        if parsed.path == "/api/gateways/aprs":
+            self.respond_json(build_aprs_gateway_payload(self.config.app))
+            return
+        if parsed.path == "/api/gateways/aprs-rf":
+            payload = build_aprs_rf_gateway_payload(self.config.app)
+            if not self._is_aprs_routing_operator():
+                payload["ehn_routing_available"] = False
+                payload["ehn_routing_unavailable_reason"] = "Routing control requires a local Workbench or enabled LAN control."
+            elif not payload["ehn_routing_available"]:
+                payload["ehn_routing_unavailable_reason"] = "Configure the standalone APRS Gateway to control routing."
+            self.respond_json(payload)
+            return
         if parsed.path == "/api/gateways/meshtastic":
             self.respond_json(build_meshtastic_gateway_payload(self.config.app))
             return
@@ -3200,6 +3493,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             status, response = send_meshtastic_direct_message_payload(self.config.app, payload)
             self.respond_json(response, status=status)
             return
+        if parsed.path == "/api/gateways/meshtastic/telemetry":
+            self.read_json_body()
+            status, response = publish_meshtastic_telemetry_payload(self.config.app)
+            self.respond_json(response, status=status)
+            return
+        if parsed.path == "/api/gateways/aprs-rf/send":
+            payload = self.read_json_body()
+            status, response = send_aprs_rf_message_payload(self.config.app, payload)
+            self.respond_json(response, status=status)
+            return
+        if parsed.path == "/api/gateways/aprs-rf/routing":
+            self.handle_aprs_routing()
+            return
+        if parsed.path in {"/api/directory/registration", "/api/directory/aprs-registration"}:
+            self.handle_registration(legacy=parsed.path.endswith("/aprs-registration"))
+            return
         client = MeshCoreRuntimeClient.from_settings(self.config.settings)
         if parsed.path == "/api/messages/directed-private":
             payload = self.read_json_body()
@@ -3214,6 +3523,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/directory/user":
             payload = self.read_json_body()
             status, response = save_directory_user_payload(self.config.settings, payload)
+            self.respond_json(response, status=status)
+            return
+        if parsed.path == "/api/directory/aprs-settings":
+            payload = self.read_json_body()
+            status, response = save_aprs_settings_payload(self.config.settings, payload)
             self.respond_json(response, status=status)
             return
         directory_delete_prefix = "/api/directory/user/"
@@ -3326,6 +3640,93 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def handle_registration(self, *, legacy: bool = False) -> None:
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if (
+            not (self._is_local_aprs_operator() or self.config.settings.aprs_rf_registration_lan_approval_enabled)
+            or (origin is not None and origin != f"http://{host}")
+            or self.headers.get_content_type() != "application/json"
+        ):
+            self.respond_json({"error": "Registration approval requires an authorized Workbench JSON request."}, status=HTTPStatus.FORBIDDEN)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 1024:
+                raise ValueError("Invalid registration request size.")
+            payload = self.read_json_body()
+            address, action = payload.get("address"), payload.get("action")
+            network = "APRS" if legacy else payload.get("network")
+            user_id = payload.get("link_user_id")
+            if (
+                not isinstance(network, str) or not isinstance(address, str) or not isinstance(action, str)
+                or (user_id is not None and not isinstance(user_id, str))
+            ):
+                raise ValueError("A network, station address and action are required.")
+            network = network.strip().upper()
+            if network != "APRS" or self.config.app.aprs_registration is None:
+                self.respond_json({"error": f"Registration for {network} is disabled."}, status=HTTPStatus.FORBIDDEN)
+                return
+            self.config.app.directory_store.decide_registration(
+                network, address, action, link_user_id=user_id,
+            )
+        except RegistrationConflictError as exc:
+            self.respond_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            return
+        except ValueError as exc:
+            self.respond_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        except sqlite3.Error:
+            logging.getLogger(__name__).exception("Could not save registration decision")
+            self.respond_json({"error": "Could not save registration decision."}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        self.respond_json({"ok": True})
+
+    def _is_local_aprs_operator(self) -> bool:
+        host = self.headers.get("Host", "")
+        port = self.server.server_address[1]
+        origin = self.headers.get("Origin")
+        return (
+            self.config.listen_host in {"127.0.0.1", "localhost"}
+            and self.client_address[0] == "127.0.0.1"
+            and host in {f"127.0.0.1:{port}", f"localhost:{port}"}
+            and (origin is None or origin == f"http://{host}")
+        )
+
+    def _is_aprs_routing_operator(self) -> bool:
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        return self._is_local_aprs_operator() or (
+            self.config.settings.aprs_rf_routing_lan_control_enabled
+            and bool(host) and (origin is None or origin == f"http://{host}")
+        )
+
+    def handle_aprs_routing(self) -> None:
+        if not self._is_aprs_routing_operator() or self.headers.get_content_type() != "application/json":
+            self.respond_json({"error": "APRS routing requires an authorized Workbench JSON request."}, status=HTTPStatus.FORBIDDEN)
+            return
+        control = self.config.app.aprs_routing_control
+        if control is None:
+            self.respond_json({"error": "Configure the standalone APRS Gateway before enabling routing."}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 1024:
+                raise ValueError("Invalid routing request size.")
+            payload = self.read_json_body()
+            enabled = payload.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean.")
+            control.set_enabled(enabled)
+        except ValueError as exc:
+            self.respond_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        except (sqlite3.Error, RuntimeError):
+            logging.getLogger(__name__).exception("Could not change APRS routing")
+            self.respond_json({"error": "Could not save APRS routing setting."}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        self.respond_json({"ok": True, "enabled": enabled})
+
     def read_json_body(self) -> dict[str, Any]:
         content_length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(content_length) if content_length > 0 else b""
@@ -3396,6 +3797,109 @@ def poll_meshcore_inbound_events(settings: BasestationSettings, app: Basestation
     _process_meshcore_private_inbound_events(settings, client, app, events=events)
 
 
+def _route_aprs_inbound_item(app: BasestationApp, item: dict[str, object]) -> tuple[str, str]:
+    adapter = app.aprs_outbound_adapter
+    if adapter is None or adapter.resolver is None:
+        raise RuntimeError("APRS sender resolver is unavailable.")
+    try:
+        resolved = adapter.resolver.find_eligible_user(str(item["sender_endpoint"]))
+    except RegistrationConflictError as exc:
+        return "blocked", str(exc)
+    if resolved is None:
+        return "blocked", "APRS sender is not an approved, enabled Directory user."
+    sender = resolved[0]
+    inbound = InboundTextMessage(
+        gateway_id=str(item["gateway_id"]), network="aprs",
+        sender_endpoint=str(item["sender_endpoint"]), text=str(item["message_text"]),
+    )
+    result = app.inbound_router.ingest_inbound_text_message(inbound)
+    classification = result.classification
+    if (
+        not classification.is_valid_ehn or classification.action != "route"
+        or result.sender_entry is None or result.sender_entry.user.user_id != sender.user.user_id
+    ):
+        return "blocked", classification.reason or "APRS sender or message is not eligible for routing."
+    target = classification.target
+    if target is None:
+        return "blocked", "The message has no EHN target."
+    event_key = str(item["inbound_id"])
+    if target.target_type == "user":
+        outcome = route_inbound_private_to_user_payload(
+            app, routing_result=result, gateway_label="APRS", default_network="aprs",
+            source_event_id=event_key,
+        )
+        if outcome is None:
+            return "blocked", "The direct message was not routed."
+        status = str(outcome.get("status") or "unknown")
+        detail = str(outcome.get("detail") or status)
+        if outcome.get("accepted"):
+            return "submitted", f"{outcome.get('network')}: {status}; {detail}"
+        return ("uncertain" if status == "uncertain" else "failed" if status == "failed" else "blocked"), detail
+    if target.target_type != "group":
+        return "blocked", "APRS forwarding supports direct users and local groups only."
+    if target.target_id.upper() != classification.gateway_id.upper() and not _is_local_sms_group(
+        app.settings, target.target_id,
+    ):
+        return "blocked", "The requested group is not local to this station."
+
+    text = _render_mesh_private_bridge_text(
+        gateway_label="APRS", sender_label=_identity_label_for_entry(sender) or classification.sender_endpoint,
+        body=classification.body,
+    )
+    outcomes: dict[str, dict[str, Any]] = {}
+    if app.settings.sms_enabled:
+        count = _queue_group_sms(app, body=text, event_key=event_key, exclude_user_id=sender.user.user_id)
+        outcomes["sms"] = {"accepted": count > 0, "status": "queued" if count else "no_recipients", "count": count}
+    if app.settings.meshtastic_enabled:
+        _, meshtastic = send_meshtastic_group_message_payload(app, {"text": text})
+        outcomes["meshtastic"] = {
+            "accepted": bool(meshtastic.get("accepted")),
+            "status": str(meshtastic.get("status") or meshtastic.get("error") or "failed"),
+        }
+    if app.settings.meshcore_enabled:
+        meshcore = _fanout_meshtastic_group_to_meshcore(
+            app, {}, event_key=event_key, text=text, uncertain_on_error=True,
+        )
+        outcomes["meshcore"] = {
+            "accepted": bool(meshcore.get("accepted")),
+            "status": str(meshcore.get("status") or "failed"),
+            "detail": meshcore.get("detail"),
+        }
+    outcomes["aprs"] = _queue_group_aprs(
+        app, body=text, event_key=event_key, source_network="aprs",
+        source_gateway_id=classification.gateway_id, exclude_user_id=sender.user.user_id,
+    )
+    accepted = any(outcome.get("accepted") for outcome in outcomes.values())
+    unsuccessful = any(
+        outcome.get("status") == "partial"
+        or (not outcome.get("accepted") and outcome.get("status") not in {"no_recipients", "disabled"})
+        for outcome in outcomes.values()
+    )
+    uncertain = any(outcome.get("status") == "uncertain" for outcome in outcomes.values())
+    state = "uncertain" if uncertain else "partial" if accepted and unsuccessful else "submitted" if accepted else "failed" if unsuccessful else "blocked"
+    return state, json.dumps(outcomes, sort_keys=True)
+
+
+def poll_aprs_inbound_routing(app: BasestationApp, *, limit: int = 20) -> None:
+    control = app.aprs_routing_control
+    if control is None:
+        return
+    with control.lock:
+        if not control.enabled:
+            return
+        for _ in range(limit):
+            item = app.delivery_store.claim_aprs_inbound_routing()
+            if item is None:
+                return
+            inbound_id = str(item["inbound_id"])
+            try:
+                state, detail = _route_aprs_inbound_item(app, item)
+            except (sqlite3.Error, ValueError, RuntimeError, OSError) as exc:
+                logging.getLogger(__name__).exception("APRS inbound forwarding %s was interrupted", inbound_id)
+                state, detail = "uncertain", f"Forwarding interrupted; delivery may have occurred: {exc}"
+            app.delivery_store.finish_aprs_inbound_routing(inbound_id, state=state, detail=detail)
+
+
 def poll_meshtastic_inbound_events(app: BasestationApp) -> None:
     broker = app.meshtastic_broker
     if broker is None:
@@ -3404,48 +3908,272 @@ def poll_meshtastic_inbound_events(app: BasestationApp) -> None:
     if not isinstance(gateway, MeshtasticGatewayAdapter):
         return
     for event in gateway.list_inbound_events(limit=50):
-        if event.get("message_class") == "channel_message" and _is_group_forward_echo(
-            app, network="meshtastic", channel_index=_safe_int(event.get("channel_index")),
-            text=str(event.get("text") or ""),
-        ):
-            continue
-        normalized = app.inbound_router._normalize_gateway_event(
-            broker.gateway_id,
-            event,
-            network="meshtastic",
-        )
-        if normalized is None:
-            continue
-        routing_result = app.inbound_router.ingest_inbound_text_message(normalized)
-        if routing_result.classification.conversation_scope == "group":
-            if routing_result.classification.action != "route":
-                continue
-            event_id = str(event.get("event_id") or event.get("transport_message_id") or "").strip()
-            event_key = f"meshtastic-group:{event_id}" if event_id else None
-            if event_key:
-                sender = _find_directory_user_by_endpoint(
-                    app,
-                    network="MESHTASTIC",
-                    native_address=str(event.get("sender_endpoint") or ""),
-                )
-                sender_user_id = sender.user.user_id if sender is not None else None
-                sender_label = _meshtastic_group_sender_label(app, event, sender)
-                bridge_text = f"Meshtastic group from {sender_label}: {str(event.get('text') or '').strip()}"
-                _queue_group_sms(
-                    app,
-                    body=bridge_text,
-                    event_key=event_key,
-                    exclude_user_id=sender_user_id,
-                )
-                if _safe_int(event.get("channel_index")) == app.settings.meshtastic_group_channel_index:
-                    _fanout_meshtastic_group_to_meshcore(app, event, event_key=event_key, text=bridge_text)
-        else:
-            route_inbound_private_to_user_payload(
+        _process_meshtastic_inbound_event(app, broker.gateway_id, event, retry_uncertain=isinstance(broker, RemoteMeshtasticBroker))
+        if isinstance(broker, RemoteMeshtasticBroker):
+            broker.acknowledge_inbound_event(event)
+
+
+def _process_meshtastic_inbound_event(
+    app: BasestationApp, gateway_id: str, event: dict[str, Any], *, retry_uncertain: bool,
+) -> None:
+    packet_id = str(event.get("transport_message_id") or "").strip()
+    sender_endpoint = str(event.get("sender_endpoint") or "").strip()
+    aprs_source_id = f"{sender_endpoint}:{packet_id}" if sender_endpoint and packet_id else None
+    if event.get("message_class") == "channel_message" and _is_group_forward_echo(
+        app, network="meshtastic", channel_index=_safe_int(event.get("channel_index")),
+        text=str(event.get("text") or ""),
+    ):
+        return
+    normalized = app.inbound_router._normalize_gateway_event(
+        gateway_id,
+        event,
+        network="meshtastic",
+    )
+    if normalized is None:
+        return
+    routing_result = app.inbound_router.ingest_inbound_text_message(normalized)
+    if routing_result.classification.conversation_scope == "group":
+        if routing_result.classification.action != "route":
+            return
+        event_id = str(event.get("event_id") or event.get("transport_message_id") or "").strip()
+        event_key = f"meshtastic-group:{event_id}" if event_id else None
+        if event_key:
+            sender = _find_directory_user_by_endpoint(
                 app,
-                routing_result=routing_result,
-                gateway_label="Meshtastic",
-                default_network="meshtastic",
+                network="MESHTASTIC",
+                native_address=str(event.get("sender_endpoint") or ""),
             )
+            sender_user_id = sender.user.user_id if sender is not None else None
+            sender_label = _meshtastic_group_sender_label(app, event, sender)
+            bridge_text = f"Meshtastic group from {sender_label}: {str(event.get('text') or '').strip()}"
+            _queue_group_sms(
+                app,
+                body=bridge_text,
+                event_key=event_key,
+                exclude_user_id=sender_user_id,
+            )
+            if (
+                _aprs_routing_enabled(app)
+                and _safe_int(event.get("channel_index")) == app.settings.meshtastic_group_channel_index
+                and routing_result.classification.target is not None
+                and (
+                    str(routing_result.classification.target.target_id).strip().upper()
+                    == str(gateway_id).strip().upper()
+                    or _is_local_sms_group(app.settings, routing_result.classification.target.target_id)
+                )
+            ):
+                if aprs_source_id:
+                    try:
+                        _queue_group_aprs(
+                            app, body=bridge_text, event_key=aprs_source_id, source_network="meshtastic",
+                            source_gateway_id=gateway_id, exclude_user_id=sender_user_id,
+                        )
+                    except sqlite3.Error as exc:
+                        if retry_uncertain:
+                            raise
+                        logging.getLogger(__name__).exception("Could not queue Meshtastic group for APRS")
+                        _record_delivery_event(
+                            app, gateway_id="aprs-rf-gateway", delivery_id=f"aprs-group-{uuid.uuid4().hex}",
+                            status="failed", network="aprs", summary=f"APRS group queue failed: {exc}",
+                        )
+                else:
+                    _record_delivery_event(
+                        app, gateway_id="aprs-rf-gateway", delivery_id=f"missing-aprs-event-{utc_now_iso()}",
+                        status="blocked_invalid_aprs", network="aprs",
+                        summary="APRS group forwarding requires a sender and transport message ID.",
+                    )
+            if _safe_int(event.get("channel_index")) == app.settings.meshtastic_group_channel_index:
+                result = _fanout_meshtastic_group_to_meshcore(
+                    app, event, event_key=event_key, text=bridge_text, uncertain_on_error=retry_uncertain,
+                )
+                if retry_uncertain and result.get("status") in {"uncertain", "failed", "timeout"}:
+                    raise RuntimeError(f"Meshtastic group forwarding needs retry: {result.get('detail')}")
+    else:
+        result = route_inbound_private_to_user_payload(
+            app,
+            routing_result=routing_result,
+            gateway_label="Meshtastic",
+            default_network="meshtastic",
+            source_event_id=aprs_source_id,
+        )
+        if retry_uncertain and result and result.get("status") in {"uncertain", "failed", "timeout"}:
+            raise RuntimeError(f"Meshtastic direct forwarding needs retry: {result.get('detail')}")
+
+
+def build_aprs_gateway_payload(app: BasestationApp) -> dict[str, Any]:
+    gateway = app.aprs_gateway
+    if gateway is None:
+        return {
+            "enabled": False,
+            "read_only": True,
+            "status": "disabled",
+            "positions": [],
+            "events": [],
+        }
+    return {"enabled": True, **gateway.get_details()}
+
+
+def send_aprs_rf_message_payload(
+    app: BasestationApp, request_payload: dict[str, Any],
+) -> tuple[HTTPStatus, dict[str, Any]]:
+    api_client = app.aprs_rf_gateway_api
+    if api_client is None:
+        return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "The APRS Gateway API is not configured."}
+    addressee = str(request_payload.get("addressee") or "").strip().upper()
+    text = str(request_payload.get("text") or "").strip()
+    if not addressee:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "addressee is required"}
+    plaintext = prepare_ham_plaintext(network="aprs", text=text)
+    if not plaintext.accepted or plaintext.rendered_text is None:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"APRS send blocked: {plaintext.reason}."}
+    try:
+        message = api_client.send_message(addressee=addressee, text=plaintext.rendered_text)
+    except APRSGatewayAPIError as exc:
+        status_code = exc.status_code if exc.status_code in {400, 403, 409, 429} else HTTPStatus.BAD_GATEWAY
+        return HTTPStatus(status_code), {"ok": False, "error": str(exc)}
+    return HTTPStatus.ACCEPTED, {
+        "ok": True,
+        "message": message,
+        "detail": (
+            f"Message {message.get('message_id')} to {message.get('addressee')} handed to Dire Wolf. "
+            "It is not confirmed until an ACK is received."
+        ),
+    }
+
+
+def build_aprs_rf_gateway_payload(app: BasestationApp) -> dict[str, Any]:
+    try:
+        ehn_deliveries = app.delivery_store.list_aprs_outbound_deliveries(include_content=True, limit=100)
+        ehn_deliveries_error = None
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).exception("Could not read APRS delivery records")
+        ehn_deliveries = []
+        ehn_deliveries_error = str(exc)
+    ehn_status = {
+        "ehn_routing_enabled": _aprs_routing_enabled(app),
+        "ehn_routing_available": app.aprs_routing_control is not None,
+        "ehn_outbound_deliveries": ehn_deliveries,
+        "ehn_outbound_deliveries_error": ehn_deliveries_error,
+    }
+    api_client = app.aprs_rf_gateway_api
+    if api_client is not None:
+        try:
+            details = dict(api_client.get_details())
+            if app.aprs_registration is not None:
+                details["registrations"] = app.aprs_registration.directory.list_aprs_registrations()
+            details["directed_messages"] = [
+                _resolve_aprs_message_identity(app, message)
+                for message in details.get("directed_messages", [])
+            ]
+            details["accepted_messages"] = [
+                _resolve_aprs_message_identity(app, message)
+                for message in app.delivery_store.list_aprs_inbound_messages()
+            ]
+            try:
+                details["outbound_messages"] = api_client.list_outbound_messages()
+                details["outbound_messages_error"] = None
+            except APRSGatewayAPIError as exc:
+                details["outbound_messages"] = []
+                details["outbound_messages_error"] = str(exc)
+            return {**details, **ehn_status}
+        except (APRSGatewayAPIError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            accepted_messages: list[dict[str, Any]] = []
+            accepted_messages_error = None
+            if isinstance(exc, APRSGatewayAPIError):
+                try:
+                    accepted_messages = [
+                        _resolve_aprs_message_identity(app, message)
+                        for message in app.delivery_store.list_aprs_inbound_messages()
+                    ]
+                except (sqlite3.Error, ValueError, RuntimeError) as store_exc:
+                    logging.getLogger(__name__).exception("Could not read accepted APRS messages")
+                    accepted_messages_error = str(store_exc)
+            else:
+                accepted_messages_error = str(exc)
+            return {
+                "enabled": True,
+                "read_only": True,
+                "status": "unavailable",
+                "connected": False,
+                "identity_configured": False,
+                "location_configured": False,
+                "api_error": str(exc),
+                "positions": [],
+                "events": [],
+                "accepted_messages": accepted_messages,
+                "accepted_messages_error": accepted_messages_error,
+                **ehn_status,
+            }
+
+    gateway = app.aprs_rf_gateway
+    settings = app.settings
+    callsign = settings.aprs_rf_callsign
+    ssid = settings.aprs_rf_ssid
+    station_address = f"{callsign}-{ssid}" if callsign and ssid else callsign
+    location_configured = (
+        settings.aprs_rf_latitude is not None
+        and settings.aprs_rf_longitude is not None
+    )
+    configuration = {
+        "station_callsign": callsign,
+        "ssid": ssid,
+        "station_address": station_address,
+        "identity_configured": bool(callsign),
+        "frequency_mhz": settings.aprs_rf_frequency_mhz,
+        "latitude": settings.aprs_rf_latitude,
+        "longitude": settings.aprs_rf_longitude,
+        "location_configured": location_configured,
+        "transmit_prerequisites": {
+            "callsign_configured": bool(callsign),
+            "location_configured": location_configured,
+            "receive_only_verified": bool(gateway and gateway.get_status()["connected"]),
+            "transmit_enabled": False,
+        },
+    }
+    if gateway is None:
+        return {
+            "enabled": False,
+            "read_only": True,
+            "transmit_enabled": False,
+            "status": "disabled",
+            **configuration,
+            "positions": [],
+            "events": [],
+            **ehn_status,
+        }
+    return {"enabled": True, **configuration, **gateway.get_details(), **ehn_status}
+
+
+def _resolve_aprs_message_identity(app: BasestationApp, message: dict[str, Any]) -> dict[str, Any]:
+    result = {**message, "rf_authenticated": False, "routing_status": "not_implemented"}
+    if message.get("disposition") != "ehn_directed":
+        return {**result, "identity_resolution": "filtered"}
+    sender = str(message.get("sender_endpoint") or "").strip()
+    try:
+        entry = app.directory_store.find_user_by_endpoint(network="APRS", native_address=sender)
+    except AmbiguousEndpointError as exc:
+        return {**result, "identity_resolution": "ambiguous", "resolution_detail": str(exc)}
+    except ValueError as exc:
+        return {**result, "identity_resolution": "invalid_sender", "resolution_detail": str(exc)}
+    if entry is None:
+        return {**result, "identity_resolution": "unknown", "candidate_status": "not_created"}
+    return {
+        **result,
+        "identity_resolution": "matched",
+        "sender_user_id": entry.user.user_id,
+        "sender_identity_id": entry.identity.identity_id,
+        "sender_display_name": entry.identity.display_name,
+        "directory_user_status": entry.user.status,
+        "directory_identity_status": entry.identity.status,
+        "directory_conflict": entry.conflict_flag,
+        "aprs_endpoints": [
+            {
+                "endpoint_id": endpoint.endpoint_id, "native_address": endpoint.native_address,
+                "enabled": endpoint.enabled, "verified": endpoint.verified,
+            }
+            for endpoint in entry.endpoints if endpoint.network == "APRS"
+        ],
+    }
 
 
 def _meshtastic_group_sender_label(
@@ -3479,6 +4207,7 @@ def _fanout_meshtastic_group_to_meshcore(
     *,
     event_key: str,
     text: str,
+    uncertain_on_error: bool = False,
 ) -> dict[str, Any]:
     if not app.settings.meshcore_enabled:
         return {"accepted": False, "status": "disabled"}
@@ -3515,7 +4244,8 @@ def _fanout_meshtastic_group_to_meshcore(
                     "channel_index": channel_index,
                 }
     except Exception as exc:
-        result = {"accepted": False, "status": "failed", "detail": str(exc)}
+        logging.getLogger(__name__).exception("MeshCore group forwarding failed")
+        result = {"accepted": False, "status": "uncertain" if uncertain_on_error else "failed", "detail": str(exc)}
     _record_delivery_event(
         app,
         gateway_id=app.settings.meshcore_gateway_id,
@@ -3541,7 +4271,13 @@ def run_workbench_server(*, settings: BasestationSettings, host: str, port: int)
         started_at_utc=iso_utc(),
     )
     server = WorkbenchServer((host, port), WorkbenchHandler, config)
+    aprs_gateway = config.app.aprs_gateway
+    aprs_rf_gateway = config.app.aprs_rf_gateway
     meshtastic_broker = config.app.meshtastic_broker
+    if aprs_gateway is not None:
+        aprs_gateway.start()
+    if aprs_rf_gateway is not None:
+        aprs_rf_gateway.start()
     if meshtastic_broker is not None:
         meshtastic_broker.start()
     scheduler: MaintenanceScheduler | None = None
@@ -3550,22 +4286,56 @@ def run_workbench_server(*, settings: BasestationSettings, host: str, port: int)
         scheduler.start()
     ingest_stop = threading.Event()
     ingest_thread: threading.Thread | None = None
-    if settings.meshcore_enabled or meshtastic_broker is not None:
+    meshtastic_thread: threading.Thread | None = None
+    remote_meshtastic = isinstance(meshtastic_broker, RemoteMeshtasticBroker)
+    if remote_meshtastic:
+        def meshtastic_ingest_loop() -> None:
+            delay = 1.0
+            while not ingest_stop.wait(delay):
+                try:
+                    poll_meshtastic_inbound_events(config.app)
+                    delay = 1.0
+                except Exception:
+                    logging.getLogger(__name__).exception("Meshtastic inbound processing failed; will retry.")
+                    delay = 10.0
+
+        meshtastic_thread = threading.Thread(target=meshtastic_ingest_loop, name="ehn-meshtastic-ingest", daemon=True)
+        meshtastic_thread.start()
+    if settings.meshcore_enabled or (meshtastic_broker is not None and not remote_meshtastic) or config.app.aprs_rf_gateway_api is not None:
         def ingest_loop() -> None:
             next_meshcore_poll = 0.0
+            next_aprs_poll = 0.0
             while not ingest_stop.wait(0.1):
                 now = time.monotonic()
+                if config.app.aprs_rf_gateway_api is not None and now >= next_aprs_poll:
+                    next_aprs_poll = now + 2.0
+                    try:
+                        config.app.delivery_store.list_aprs_inbound_messages()
+                        adapter = config.app.aprs_outbound_adapter
+                        if adapter is None:
+                            raise ValueError("APRS RF gateway adapter is unavailable.")
+                        gateway = config.app.gateway_registry.get_gateway(adapter.gateway_id)
+                        if gateway is None:
+                            raise ValueError("APRS RF gateway adapter is not registered.")
+                        poll_aprs_inbound_routing(config.app)
+                        details = gateway.get_status()
+                        if config.app.aprs_registration is not None:
+                            config.app.aprs_registration.send_next_notice(gateway, details)
+                        if config.app.aprs_delivery_dispatcher is not None and config.app.aprs_routing_control is not None:
+                            config.app.aprs_routing_control.poll(config.app.aprs_delivery_dispatcher, details)
+                    except (APRSGatewayAPIError, sqlite3.Error, ValueError, RuntimeError) as exc:
+                        logging.getLogger(__name__).error("APRS gateway processing failed: %s", exc)
                 if settings.meshcore_enabled and now >= next_meshcore_poll:
                     next_meshcore_poll = now + 1.0
                     try:
                         poll_meshcore_inbound_events(settings, config.app)
                     except Exception:
-                        pass
-                if meshtastic_broker is not None:
+                        logging.getLogger(__name__).exception("MeshCore inbound processing failed.")
+                if meshtastic_broker is not None and not remote_meshtastic:
                     try:
                         poll_meshtastic_inbound_events(config.app)
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).exception("Meshtastic inbound processing failed.")
 
         ingest_thread = threading.Thread(target=ingest_loop, name="ehn-gateway-ingest", daemon=True)
         ingest_thread.start()
@@ -3573,8 +4343,10 @@ def run_workbench_server(*, settings: BasestationSettings, host: str, port: int)
     print(f"Static root: {config.static_dir}")
     print(f"MeshCore carrier: {settings.meshcore_link_carrier}")
     print(f"MeshCore endpoint: {settings.meshcore_link_endpoint or settings.meshcore_base_url}")
-    if meshtastic_broker is not None:
+    if meshtastic_broker is not None and not remote_meshtastic:
         print(f"Meshtastic serial port: {settings.meshtastic_serial_port}")
+    elif remote_meshtastic:
+        print(f"Meshtastic gateway: {settings.meshtastic_gateway_url}")
     print(f"Delivery maintenance: {'every ' + str(scheduler.interval_seconds) + 's' if scheduler else 'disabled'}")
     try:
         server.serve_forever()
@@ -3584,8 +4356,14 @@ def run_workbench_server(*, settings: BasestationSettings, host: str, port: int)
         ingest_stop.set()
         if ingest_thread is not None:
             ingest_thread.join(timeout=1)
+        if meshtastic_thread is not None:
+            meshtastic_thread.join(timeout=5)
         if scheduler is not None:
             scheduler.stop()
+        if aprs_gateway is not None:
+            aprs_gateway.stop()
+        if aprs_rf_gateway is not None:
+            aprs_rf_gateway.stop()
         if meshtastic_broker is not None:
             meshtastic_broker.stop()
         server.server_close()
